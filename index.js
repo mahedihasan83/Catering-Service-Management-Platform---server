@@ -5664,3 +5664,292 @@ app.patch('/api/admin/reports/:id', formLimiter, requireAuth, requireRole(ROLES.
 });
 
 /* ============================================================================
+ * 20. INDEXES, SEEDING, 404/ERROR HANDLERS & SERVER STARTUP
+ * ========================================================================== */
+
+async function ensureIndexes() {
+  await Promise.all([
+    managers.createIndex({ userId: 1 }, { unique: true, name: 'managers_userId_unique' }),
+    managers.createIndex({ status: 1 }, { name: 'managers_status_idx' }),
+
+    categories.createIndex({ slug: 1 }, { unique: true, name: 'categories_slug_unique' }),
+    categories.createIndex({ isActive: 1, order: 1 }, { name: 'categories_active_order_idx' }),
+
+    packagesCol.createIndex({ managerId: 1, isDeleted: 1 }, { name: 'packages_manager_deleted_idx' }),
+    packagesCol.createIndex({ categoryId: 1 }, { name: 'packages_category_idx' }),
+    packagesCol.createIndex(
+      { isPublished: 1, isDeleted: 1, categoryId: 1, pricePerPerson: 1 },
+      { name: 'packages_catalogue_filter_idx' },
+    ),
+    packagesCol.createIndex({ pricePerPerson: 1 }, { name: 'packages_price_idx' }),
+    packagesCol.createIndex({ createdAt: -1 }, { name: 'packages_createdAt_idx' }),
+
+    bookingsCol.createIndex({ bookingCode: 1 }, { unique: true, name: 'bookings_code_unique' }),
+    bookingsCol.createIndex({ customerId: 1, createdAt: -1 }, { name: 'bookings_customer_created_idx' }),
+    bookingsCol.createIndex({ managerId: 1, status: 1, eventDate: 1 }, { name: 'bookings_manager_status_date_idx' }),
+    bookingsCol.createIndex({ status: 1, paymentStatus: 1 }, { name: 'bookings_status_payment_idx' }),
+    bookingsCol.createIndex({ packageId: 1 }, { name: 'bookings_package_idx' }),
+    bookingsCol.createIndex({ eventDate: 1 }, { name: 'bookings_eventDate_idx' }),
+    bookingsCol.createIndex({ createdAt: -1 }, { name: 'bookings_createdAt_idx' }),
+
+    transactionsCol.createIndex({ transactionId: 1 }, { unique: true, name: 'transactions_txnId_unique' }),
+    transactionsCol.createIndex(
+      { activeKey: 1 },
+      { unique: true, sparse: true, name: 'transactions_active_payment_unique' },
+    ),
+    transactionsCol.createIndex({ bookingId: 1, createdAt: -1 }, { name: 'transactions_booking_idx' }),
+    transactionsCol.createIndex({ managerId: 1, status: 1 }, { name: 'transactions_manager_status_idx' }),
+    transactionsCol.createIndex({ customerId: 1, status: 1 }, { name: 'transactions_customer_status_idx' }),
+    transactionsCol.createIndex({ status: 1, paidAt: -1 }, { name: 'transactions_status_paidAt_idx' }),
+    transactionsCol.createIndex({ createdAt: -1 }, { name: 'transactions_createdAt_idx' }),
+
+    reviewsCol.createIndex({ bookingId: 1 }, { unique: true, name: 'reviews_booking_unique' }),
+    reviewsCol.createIndex({ packageId: 1, createdAt: -1 }, { name: 'reviews_package_idx' }),
+    reviewsCol.createIndex({ managerId: 1, createdAt: -1 }, { name: 'reviews_manager_idx' }),
+
+    wishlistsCol.createIndex({ userId: 1, packageId: 1 }, { unique: true, name: 'wishlists_user_package_unique' }),
+
+    notificationsCol.createIndex({ userId: 1, read: 1, createdAt: -1 }, { name: 'notifications_user_read_idx' }),
+
+    applicationsCol.createIndex({ applicantId: 1, createdAt: -1 }, { name: 'applications_applicant_idx' }),
+    applicationsCol.createIndex({ status: 1, createdAt: -1 }, { name: 'applications_status_idx' }),
+
+    reportsCol.createIndex({ bookingId: 1, status: 1 }, { name: 'reports_booking_status_idx' }),
+    reportsCol.createIndex({ reportedBy: 1, status: 1 }, { name: 'reports_reporter_status_idx' }),
+    reportsCol.createIndex({ status: 1, createdAt: -1 }, { name: 'reports_status_created_idx' }),
+  ]);
+}
+
+const DEFAULT_CATEGORIES = [
+  {
+    name: 'Wedding Catering',
+    slug: 'wedding-catering',
+    description: 'Elegant full-course wedding menus, live counters and guest-ready catering teams for your big day.',
+    icon: '💍',
+    order: 1,
+  },
+  {
+    name: 'Corporate Catering',
+    slug: 'corporate-catering',
+    description: 'Professional office lunches, conferences, seminars and corporate event catering with reliable timing.',
+    icon: '🏢',
+    order: 2,
+  },
+  {
+    name: 'Birthday Catering',
+    slug: 'birthday-catering',
+    description: 'Fun and flavorful birthday party menus with snacks, main courses, desserts and beverages.',
+    icon: '🎂',
+    order: 3,
+  },
+  {
+    name: 'Outdoor Catering',
+    slug: 'outdoor-catering',
+    description: 'Freshly prepared outdoor event catering for picnics, open-air celebrations and community gatherings.',
+    icon: '🌿',
+    order: 4,
+  },
+  {
+    name: 'Family Event Catering',
+    slug: 'family-event-catering',
+    description: 'Homely, generous catering packages for family gatherings, anniversaries, reunions and religious festivals.',
+    icon: '👨‍👩‍👧',
+    order: 5,
+  },
+];
+
+async function seedDefaultCategories() {
+  const now = new Date();
+  for (const category of DEFAULT_CATEGORIES) {
+    await categories.updateOne(
+      { slug: category.slug },
+      {
+        $setOnInsert: {
+          ...category,
+          image: '',
+          isActive: true,
+          createdAt: now,
+          updatedAt: now,
+        },
+      },
+      { upsert: true },
+    );
+  }
+}
+
+async function seedAdminAccount() {
+  if (!ADMIN_EMAIL && !ADMIN_PASSWORD) {
+    console.warn('[seed] ADMIN_EMAIL / ADMIN_PASSWORD are not configured. Skipping admin seed.');
+    return;
+  }
+  if (!ADMIN_EMAIL || !ADMIN_PASSWORD) {
+    console.warn('[seed] Both ADMIN_EMAIL and ADMIN_PASSWORD are required to seed the admin account. Skipping.');
+    return;
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ADMIN_EMAIL)) {
+    console.warn('[seed] ADMIN_EMAIL is not a valid email address. Skipping admin seed.');
+    return;
+  }
+  if (!isStrongPassword(ADMIN_PASSWORD)) {
+    console.warn('[seed] ADMIN_PASSWORD does not meet the password policy. Skipping admin seed.');
+    return;
+  }
+
+  try {
+    const existing = await users.findOne({ email: ADMIN_EMAIL });
+    if (existing) {
+      if ((existing.role || ROLES.CUSTOMER) === ROLES.ADMIN) {
+        console.log(`[seed] Admin account ready: ${ADMIN_EMAIL}`);
+      } else {
+        console.warn(
+          `[seed] An account already exists for ${ADMIN_EMAIL} with role "${existing.role || ROLES.CUSTOMER}". It was NOT auto-promoted for security; promote it from the admin dashboard or use a different ADMIN_EMAIL.`,
+        );
+      }
+      return;
+    }
+
+    const result = await auth.api.signUpEmail({
+      body: { name: ADMIN_NAME, email: ADMIN_EMAIL, password: ADMIN_PASSWORD },
+    });
+    const userId = result?.user?.id;
+    if (!userId) throw new Error('BetterAuth did not return a user id.');
+
+    await users.updateOne(
+      { _id: userId },
+      { $set: { role: ROLES.ADMIN, emailVerified: true, updatedAt: new Date() } },
+    );
+    // Remove the session created by server-side signup; the admin will log in normally.
+    await sessions.deleteMany({ userId });
+    console.log(`[seed] Admin account created: ${ADMIN_EMAIL}`);
+  } catch (error) {
+    console.error('[seed] Could not create the admin account:', error?.body?.message || error?.message || error);
+  }
+}
+
+// 404 for every unmatched route (API friendly JSON, never an HTML stack trace).
+app.use((req, res) => {
+  res.status(404).json({
+    success: false,
+    message: `Route not found: ${req.method} ${req.originalUrl}`,
+    requestId: req.id,
+  });
+});
+
+// Central error handler. Internal details and stack traces never reach clients in production.
+// eslint-disable-next-line no-unused-vars
+app.use((error, req, res, next) => {
+  if (res.headersSent) return next(error);
+
+  if (error instanceof ApiError) {
+    const payload = { success: false, message: error.message, requestId: req.id };
+    if (error.errors) payload.errors = error.errors;
+    return res.status(error.status).json(payload);
+  }
+
+  if (error?.type === 'entity.parse.failed' || (error instanceof SyntaxError && error?.status === 400 && 'body' in error)) {
+    return res.status(400).json({ success: false, message: 'Invalid JSON body.', requestId: req.id });
+  }
+  if (error?.type === 'entity.too.large' || error?.status === 413) {
+    return res.status(413).json({ success: false, message: 'Request body is too large.', requestId: req.id });
+  }
+  if (error instanceof multer.MulterError) {
+    const message =
+      error.code === 'LIMIT_FILE_SIZE'
+        ? 'Image is too large. Maximum allowed size is 5 MB.'
+        : `Image upload error: ${error.message}`;
+    return res.status(400).json({ success: false, message, requestId: req.id });
+  }
+  if (error?.code === 11000) {
+    const fields = Object.keys(error.keyPattern || error.keyValue || {});
+    let message = 'A record with these details already exists.';
+    if (fields.includes('activeKey')) message = 'A payment for this booking is already in progress or completed.';
+    else if (fields.includes('bookingCode')) message = 'A booking with this code already exists. Please retry.';
+    else if (fields.includes('slug') || fields.includes('name')) message = 'A record with this name already exists.';
+    else if (fields.includes('email')) message = 'An account with this email already exists.';
+    else if (fields.includes('bookingId')) message = 'This record already exists.';
+    else if (fields.length) message = `A record with this ${fields[0]} already exists.`;
+    return res.status(409).json({ success: false, message, requestId: req.id });
+  }
+  if (error?.name === 'BSONError' || error?.name === 'BSONTypeError') {
+    return res.status(400).json({ success: false, message: 'Invalid identifier supplied.', requestId: req.id });
+  }
+  if (error?.code === 121) {
+    return res.status(400).json({ success: false, message: 'Invalid data supplied.', requestId: req.id });
+  }
+
+  console.error(`[error] ${req.method} ${req.originalUrl} (requestId=${req.id}):`, error);
+  const isProd = IS_PRODUCTION;
+  return res.status(500).json({
+    success: false,
+    message: isProd
+      ? 'Something went wrong on the server. Please try again later.'
+      : `Internal server error: ${error?.message || 'unknown error'}`,
+    requestId: req.id,
+  });
+});
+
+let httpServer = null;
+
+try {
+  await ensureIndexes();
+  await seedDefaultCategories();
+  await seedAdminAccount();
+} catch (error) {
+  console.error('[startup] Initialization failed:', error.message);
+  await mongoClient.close().catch(() => {});
+  process.exit(1);
+}
+
+httpServer = app.listen(PORT, () => {
+  console.log('------------------------------------------------------------');
+  console.log(`[startup] CaterPro API is listening on port ${PORT}`);
+  console.log(`[startup] Environment: ${NODE_ENV}`);
+  console.log(`[startup] Public API URL: ${APP_URL}`);
+  console.log(`[startup] Allowed client origins: ${[...CLIENT_ORIGINS].join(', ')}`);
+  console.log(`[startup] Auth: BetterAuth + JWT (${JWT_EXPIRATION}) | Google OAuth: ${GOOGLE_ENABLED ? 'enabled' : 'disabled'}`);
+  console.log(
+    `[startup] Payment gateway: ${PAYMENT_CONFIGURED ? (SSL_SANDBOX ? 'SSLCommerz sandbox' : 'SSLCommerz LIVE') : 'not configured'}`,
+  );
+  console.log(`[startup] AI assistant: ${GEMINI_API_KEY ? `Gemini (${GEMINI_MODEL})` : 'not configured'}`);
+  console.log(
+    `[startup] Image uploads: ${CLOUDINARY_ENABLED ? 'Cloudinary' : 'local disk fallback (configure Cloudinary for durable production uploads)'}`,
+  );
+  console.log(`[startup] Email notifications: ${SMTP_ENABLED ? 'SMTP enabled' : 'disabled'}`);
+  console.log('------------------------------------------------------------');
+});
+
+httpServer.on('error', (error) => {
+  console.error('[startup] HTTP server error:', error.message);
+});
+
+let shuttingDown = false;
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[shutdown] ${signal} received. Closing HTTP server and MongoDB connection...`);
+  const forceTimer = setTimeout(() => {
+    console.error('[shutdown] Forced exit after timeout.');
+    process.exit(1);
+  }, 10000);
+  forceTimer.unref();
+
+  httpServer.close(async (error) => {
+    if (error) console.error('[shutdown] Error while closing HTTP server:', error.message);
+    try {
+      await mongoClient.close();
+    } catch (closeError) {
+      console.error('[shutdown] Error while closing MongoDB connection:', closeError.message);
+    }
+    process.exit(0);
+  });
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('unhandledRejection', (reason) => {
+  console.error('[process] Unhandled promise rejection:', reason?.stack || reason);
+});
+process.on('uncaughtException', (error) => {
+  console.error('[process] Uncaught exception:', error);
+  shutdown('uncaughtException');
+});
