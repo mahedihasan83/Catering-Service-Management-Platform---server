@@ -869,3 +869,463 @@ const requireRole = (...allowedRoles) => (req, res, next) => {
 };
 
 /* ============================================================================
+ * 7. SERIALIZERS & DECORATORS
+ * ========================================================================== */
+
+function serializeUser(user) {
+  if (!user) return null;
+  return {
+    id: safeId(user._id) || user.id,
+    name: user.name || '',
+    email: user.email || '',
+    role: ALL_ROLES.includes(user.role) ? user.role : ROLES.CUSTOMER,
+    image: user.image || '',
+    phone: user.phone || '',
+    address: user.address || '',
+    emailVerified: Boolean(user.emailVerified),
+    createdAt: user.createdAt || null,
+    updatedAt: user.updatedAt || null,
+  };
+}
+
+function serializeManagerProfile(profile) {
+  if (!profile) return null;
+  return {
+    id: safeId(profile._id),
+    userId: profile.userId,
+    businessName: profile.businessName || '',
+    description: profile.description || '',
+    contactNumber: profile.contactNumber || '',
+    address: profile.address || '',
+    businessImage: profile.businessImage || '',
+    status: profile.status || 'active',
+    createdAt: profile.createdAt || null,
+    updatedAt: profile.updatedAt || null,
+  };
+}
+
+function serializeCategory(category, packageCount = undefined) {
+  if (!category) return null;
+  const data = {
+    id: safeId(category._id),
+    name: category.name,
+    slug: category.slug,
+    description: category.description || '',
+    image: category.image || '',
+    icon: category.icon || '',
+    isActive: category.isActive !== false,
+    order: Number(category.order) || 0,
+    createdAt: category.createdAt || null,
+    updatedAt: category.updatedAt || null,
+  };
+  if (packageCount !== undefined) data.packageCount = packageCount;
+  return data;
+}
+
+function serializeMenuItem(item) {
+  return {
+    id: safeId(item._id),
+    name: item.name,
+    description: item.description || '',
+    category: item.category || 'Others',
+    image: item.image || '',
+  };
+}
+
+function serializePackage(doc, { category = null, manager = null, rating = null, managerMode = 'none' } = {}) {
+  const data = {
+    id: safeId(doc._id),
+    managerId: doc.managerId,
+    name: doc.name,
+    description: doc.description,
+    categoryId: safeId(doc.categoryId),
+    category: category
+      ? { id: safeId(category._id), name: category.name, slug: category.slug }
+      : null,
+    image: doc.image || '',
+    images: Array.isArray(doc.images) && doc.images.length ? doc.images : doc.image ? [doc.image] : [],
+    pricePerPerson: Number(doc.pricePerPerson) || 0,
+    minGuests: Number(doc.minGuests) || 1,
+    menuItems: Array.isArray(doc.menuItems) ? doc.menuItems.map(serializeMenuItem) : [],
+    menuItemCount: Array.isArray(doc.menuItems) ? doc.menuItems.length : 0,
+    additionalInfo: doc.additionalInfo || '',
+    isPublished: doc.isPublished !== false,
+    isFeatured: Boolean(doc.isFeatured),
+    isDeleted: Boolean(doc.isDeleted),
+    deletedAt: doc.deletedAt || null,
+    averageRating: roundRating(rating?.averageRating || 0),
+    reviewCount: Number(rating?.reviewCount) || 0,
+    createdAt: doc.createdAt || null,
+    updatedAt: doc.updatedAt || null,
+  };
+
+  if (manager && managerMode !== 'none') {
+    data.manager = {
+      id: manager.userId,
+      businessName: manager.businessName || '',
+      businessImage: manager.businessImage || '',
+    };
+    if (managerMode === 'full' || managerMode === 'admin') {
+      data.manager.description = manager.description || '';
+      data.manager.contactNumber = manager.contactNumber || '';
+      data.manager.address = manager.address || '';
+    }
+    if (managerMode === 'admin') data.manager.status = manager.status || 'inactive';
+  }
+  return data;
+}
+
+async function decoratePackageDocs(docs, { managerMode = 'none' } = {}) {
+  if (!docs || !docs.length) return [];
+  const categoryObjectIds = [
+    ...new Set(docs.map((doc) => safeId(doc.categoryId)).filter((id) => id && /^[a-f\d]{24}$/i.test(id))),
+  ].map((id) => new ObjectId(id));
+  const managerUserIds = [...new Set(docs.map((doc) => doc.managerId).filter(Boolean))];
+  const packageIds = docs.map((doc) => doc._id);
+
+  const [categoryDocs, managerDocs, ratingRows] = await Promise.all([
+    categoryObjectIds.length ? categories.find({ _id: { $in: categoryObjectIds } }).toArray() : [],
+    managerMode !== 'none' && managerUserIds.length ? managers.find({ userId: { $in: managerUserIds } }).toArray() : [],
+    reviewsCol
+      .aggregate([
+        { $match: { packageId: { $in: packageIds } } },
+        { $group: { _id: '$packageId', averageRating: { $avg: '$rating' }, reviewCount: { $sum: 1 } } },
+      ])
+      .toArray(),
+  ]);
+
+  const categoryMap = new Map(categoryDocs.map((category) => [safeId(category._id), category]));
+  const managerMap = new Map(managerDocs.map((manager) => [manager.userId, manager]));
+  const ratingMap = new Map(ratingRows.map((row) => [safeId(row._id), row]));
+
+  return docs.map((doc) =>
+    serializePackage(doc, {
+      category: categoryMap.get(safeId(doc.categoryId)) || null,
+      manager: managerMap.get(doc.managerId) || null,
+      rating: ratingMap.get(safeId(doc._id)) || null,
+      managerMode,
+    }),
+  );
+}
+
+async function getOneDecoratedPackage(doc, { managerMode = 'none' } = {}) {
+  const [decorated] = await decoratePackageDocs([doc], { managerMode });
+  return decorated;
+}
+
+function serializeTransaction(txn) {
+  if (!txn) return null;
+  return {
+    id: safeId(txn._id),
+    transactionId: txn.transactionId,
+    bookingId: safeId(txn.bookingId),
+    bookingCode: txn.bookingCode || '',
+    customerId: txn.customerId || '',
+    customerName: txn.customerName || '',
+    customerEmail: txn.customerEmail || '',
+    managerId: txn.managerId || '',
+    managerBusinessName: txn.managerBusinessName || '',
+    amount: Number(txn.amount) || 0,
+    currency: txn.currency || 'BDT',
+    paymentMethod: txn.paymentMethod || 'SSLCommerz',
+    status: txn.status,
+    valId: txn.valId || '',
+    bankTranId: txn.bankTranId || '',
+    cardType: txn.cardType || '',
+    cardNo: txn.cardNo || '',
+    gatewayStatus: txn.gatewayStatus || '',
+    failureReason: txn.failureReason || '',
+    refundReason: txn.refundReason || '',
+    refundReference: txn.refundReference || '',
+    refundedBy: txn.refundedBy || '',
+    paidAt: txn.paidAt || null,
+    failedAt: txn.failedAt || null,
+    refundedAt: txn.refundedAt || null,
+    createdAt: txn.createdAt || null,
+    updatedAt: txn.updatedAt || null,
+  };
+}
+
+function nextStatusesFor(booking) {
+  if (booking.status === 'Pending') return ['Confirmed', 'Rejected'];
+  const next = NEXT_EVENT_STATUS[booking.status];
+  return next ? [next] : [];
+}
+
+function serializeBooking(doc, extras = {}) {
+  if (!doc) return null;
+  return {
+    id: safeId(doc._id),
+    bookingCode: doc.bookingCode,
+    customerId: doc.customerId,
+    customerName: doc.customerName || '',
+    customerEmail: doc.customerEmail || '',
+    customerPhone: doc.customerPhone || '',
+    managerId: doc.managerId,
+    managerBusinessName: doc.managerBusinessName || '',
+    packageId: safeId(doc.packageId) || doc.packageSnapshot?.packageId || null,
+    packageSnapshot: doc.packageSnapshot || null,
+    eventType: doc.eventType,
+    eventDate: doc.eventDate,
+    eventLocation: doc.eventLocation,
+    guestCount: Number(doc.guestCount) || 0,
+    specialInstructions: doc.specialInstructions || '',
+    pricePerPerson: Number(doc.pricePerPerson) || 0,
+    totalAmount: Number(doc.totalAmount) || 0,
+    status: doc.status,
+    paymentStatus: doc.paymentStatus || 'Unpaid',
+    allowedNextStatuses: nextStatusesFor(doc),
+    rejectionReason: doc.rejectionReason || '',
+    rejectedAt: doc.rejectedAt || null,
+    acceptedAt: doc.acceptedAt || null,
+    cancelledBy: doc.cancelledBy || '',
+    cancellationReason: doc.cancellationReason || '',
+    cancelledAt: doc.cancelledAt || null,
+    completedAt: doc.completedAt || null,
+    paidAt: doc.paidAt || null,
+    refundedAt: doc.refundedAt || null,
+    statusHistory: Array.isArray(doc.statusHistory) ? doc.statusHistory : [],
+    createdAt: doc.createdAt || null,
+    updatedAt: doc.updatedAt || null,
+    ...extras,
+  };
+}
+
+function makeBookingCode() {
+  const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const randomPart = crypto.randomBytes(3).toString('hex').toUpperCase();
+  return `CAT-${datePart}-${randomPart}`;
+}
+
+function makeTransactionId() {
+  return `TXN-${Date.now()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+}
+
+function maskCardNumber(value) {
+  const text = String(value || '').trim();
+  if (!text) return '';
+  if (text.length <= 4) return text;
+  return `${'*'.repeat(Math.max(text.length - 4, 4))}${text.slice(-4)}`;
+}
+
+function parseDateRange(fromValue, toValue) {
+  const range = {};
+  if (fromValue) {
+    const from = new Date(fromValue);
+    if (Number.isNaN(from.getTime())) throw new ApiError(400, 'Invalid start date.');
+    range.$gte = from;
+  }
+  if (toValue) {
+    const to = new Date(toValue);
+    if (Number.isNaN(to.getTime())) throw new ApiError(400, 'Invalid end date.');
+    // Date-only values should include the whole end day.
+    if (/^\d{4}-\d{2}-\d{2}$/.test(String(toValue).trim())) to.setUTCHours(23, 59, 59, 999);
+    range.$lte = to;
+  }
+  if (range.$gte && range.$lte && range.$gte.getTime() > range.$lte.getTime()) {
+    throw new ApiError(400, 'Start date cannot be after end date.');
+  }
+  return Object.keys(range).length ? range : null;
+}
+
+/* ============================================================================
+ * 8. NOTIFICATIONS, EMAIL & OTHER SHARED SERVICES
+ * ========================================================================== */
+
+async function notify({ userId, type, title, message, link = '' }) {
+  if (!userId) return;
+  try {
+    await notificationsCol.insertOne({
+      userId,
+      type,
+      title,
+      message,
+      link,
+      read: false,
+      createdAt: new Date(),
+    });
+  } catch (error) {
+    console.error('[notify] Could not save notification:', error.message);
+  }
+}
+
+async function notifyAdmins({ type, title, message, link = '' }) {
+  try {
+    const admins = await users.find({ role: ROLES.ADMIN }).project({ _id: 1 }).toArray();
+    await Promise.all(admins.map((admin) => notify({ userId: safeId(admin._id), type, title, message, link })));
+  } catch (error) {
+    console.error('[notify] Could not notify admins:', error.message);
+  }
+}
+
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
+}
+
+function emailLayout(title, lines, ctaPath = '') {
+  const body = lines.map((line) => `<p style="margin:0 0 12px;line-height:1.65;color:#334155">${escapeHtml(line)}</p>`).join('');
+  const cta = ctaPath
+    ? `<p style="margin:22px 0 8px"><a href="${escapeHtml(`${PRIMARY_CLIENT_URL}${ctaPath}`)}" style="background:#14532d;color:#ffffff;text-decoration:none;padding:12px 20px;border-radius:10px;font-weight:700;display:inline-block">Open CaterPro</a></p>`
+    : '';
+  return `<!doctype html><html><body style="margin:0;background:#f8fafc;padding:28px;font-family:Arial,Helvetica,sans-serif">
+    <div style="max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;overflow:hidden">
+      <div style="background:#14532d;color:#ffffff;padding:20px 26px;font-size:22px;font-weight:800;letter-spacing:.3px">CaterPro</div>
+      <div style="padding:26px">
+        <h1 style="margin:0 0 18px;font-size:20px;color:#0f172a">${escapeHtml(title)}</h1>
+        ${body}${cta}
+      </div>
+      <div style="padding:16px 26px;background:#f8fafc;color:#64748b;font-size:12px">This is an automated email from CaterPro. Please do not reply directly.</div>
+    </div>
+  </body></html>`;
+}
+
+async function sendEmailSafe({ to, subject, text, html }) {
+  if (!to || !SMTP_ENABLED) return false;
+  try {
+    const config = { host: SMTP_HOST, port: SMTP_PORT, secure: SMTP_SECURE };
+    if (SMTP_USER) config.auth = { user: SMTP_USER, pass: SMTP_PASS };
+    const transporter = nodemailer.createTransport(config);
+    await transporter.sendMail({ from: MAIL_FROM, to, subject, text, html });
+    return true;
+  } catch (error) {
+    console.error('[mail] Could not send email:', error.message);
+    return false;
+  }
+}
+
+function queueEmail(options) {
+  if (!SMTP_ENABLED || !options?.to) return;
+  sendEmailSafe(options).catch(asyncNoop);
+}
+
+async function ensureManagerProfile(user, overrides = {}) {
+  const now = new Date();
+  const existing = await managers.findOne({ userId: user.id });
+  const base = {
+    businessName:
+      overrides.businessName ||
+      existing?.businessName ||
+      `${(user.name || 'CaterPro Partner').trim()} Catering`,
+    description: overrides.description ?? existing?.description ?? '',
+    contactNumber: overrides.contactNumber ?? existing?.contactNumber ?? user.phone ?? '',
+    address: overrides.address ?? existing?.address ?? user.address ?? '',
+    businessImage: overrides.businessImage ?? existing?.businessImage ?? user.image ?? '',
+    status: 'active',
+    updatedAt: now,
+  };
+
+  if (existing) {
+    await managers.updateOne({ _id: existing._id }, { $set: base });
+    return managers.findOne({ _id: existing._id });
+  }
+  const doc = { userId: user.id, ...base, createdAt: now };
+  const result = await managers.insertOne(doc);
+  return { ...doc, _id: result.insertedId };
+}
+
+function buildVerificationMissingMessage() {
+  return 'Payment gateway is not configured on the server. Please set SSLCOMMERZ_STORE_ID and SSLCOMMERZ_STORE_PASSWORD.';
+}
+
+/* ============================================================================
+ * 9. EXPRESS APP, SECURITY MIDDLEWARE & BETTER AUTH HANDLER
+ * ========================================================================== */
+
+const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', TRUST_PROXY_HOPS > 0 ? TRUST_PROXY_HOPS : false);
+
+app.use((req, res, next) => {
+  req.id = crypto.randomUUID();
+  res.setHeader('X-Request-Id', req.id);
+  next();
+});
+
+app.use(
+  helmet({
+    contentSecurityPolicy: false, // JSON API; the frontend serves HTML.
+    crossOriginResourcePolicy: { policy: 'cross-origin' },
+  }),
+);
+
+app.use(
+  cors({
+    origin(origin, callback) {
+      // Requests without Origin (curl, server-to-server, payment gateway callbacks) are allowed.
+      if (!origin) return callback(null, true);
+      if (CLIENT_ORIGINS.has(normalizeOrigin(origin))) return callback(null, true);
+      return callback(new ApiError(403, 'This origin is not allowed by CORS.'));
+    },
+    credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
+    exposedHeaders: ['Content-Disposition', 'X-Request-Id'],
+    maxAge: 86400,
+  }),
+);
+
+app.use(
+  '/uploads',
+  express.static(UPLOADS_DIR, {
+    index: false,
+    fallthrough: true,
+    etag: true,
+    maxAge: '7d',
+  }),
+);
+
+const limiterOptions = {
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  skip: () => DISABLE_RATE_LIMIT,
+};
+
+const rateLimitHandler = (message) => (req, res) => {
+  res.status(429).json({ success: false, message });
+};
+
+const globalApiLimiter = rateLimit({
+  ...limiterOptions,
+  windowMs: 15 * 60 * 1000,
+  limit: 1200,
+  handler: rateLimitHandler('Too many requests. Please slow down and try again shortly.'),
+});
+
+const authLimiter = rateLimit({
+  ...limiterOptions,
+  windowMs: 15 * 60 * 1000,
+  limit: 60,
+  handler: rateLimitHandler('Too many authentication attempts. Please try again in a few minutes.'),
+});
+
+const aiLimiter = rateLimit({
+  ...limiterOptions,
+  windowMs: 5 * 60 * 1000,
+  limit: 25,
+  handler: rateLimitHandler('Too many AI assistant requests. Please wait a few minutes and try again.'),
+});
+
+const paymentLimiter = rateLimit({
+  ...limiterOptions,
+  windowMs: 15 * 60 * 1000,
+  limit: 30,
+  handler: rateLimitHandler('Too many payment attempts. Please try again later.'),
+});
+
+const formLimiter = rateLimit({
+  ...limiterOptions,
+  windowMs: 15 * 60 * 1000,
+  limit: 120,
+  handler: rateLimitHandler('Too many requests. Please slow down and try again shortly.'),
+});
+
+app.use('/api', globalApiLimiter);
+app.use(['/api/auth/sign-in/email', '/api/auth/sign-up/email'], authLimiter);
+
+// BetterAuth must be mounted BEFORE express.json / urlencoded body parsers.
+app.all(['/api/auth', '/api/auth/*splat'], toNodeHandler(auth));
+
+app.use(express.json({ limit: '1mb' }));
+app.use(express.urlencoded({ extended: false, limit: '1mb' }));
+
+/* ============================================================================
