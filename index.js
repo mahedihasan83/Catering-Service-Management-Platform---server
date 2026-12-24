@@ -1980,3 +1980,559 @@ app.get('/api/partner-applications/me', requireAuth, async (req, res) => {
 });
 
 /* ============================================================================
+ * 14. BOOKINGS — CREATE, REVIEWS, REPORTS & PDF QUOTATION
+ * ========================================================================== */
+
+function bookingFilterFromQuery(q, base = {}) {
+  const filter = { ...base };
+  if (q.search) {
+    const rx = { $regex: escapeRegex(q.search), $options: 'i' };
+    filter.$or = [
+      { customerName: rx },
+      { customerEmail: rx },
+      { bookingCode: rx },
+      { eventType: rx },
+      { managerBusinessName: rx },
+    ];
+  }
+  if (q.status && q.status !== 'all') filter.status = q.status;
+  if (q.paymentStatus && q.paymentStatus !== 'all') filter.paymentStatus = q.paymentStatus;
+  return filter;
+}
+
+function transactionFilterFromQuery(q, base = {}) {
+  const filter = { ...base };
+  if (q.status && q.status !== 'all') filter.status = q.status;
+  if (q.search) {
+    const rx = { $regex: escapeRegex(q.search), $options: 'i' };
+    filter.$or = [
+      { transactionId: rx },
+      { bookingCode: rx },
+      { customerName: rx },
+      { customerEmail: rx },
+      { managerBusinessName: rx },
+    ];
+  }
+  return filter;
+}
+
+function bookingSortToMongo(sort) {
+  switch (sort) {
+    case 'oldest':
+      return { createdAt: 1 };
+    case 'event_date_asc':
+      return { eventDate: 1, createdAt: 1 };
+    case 'event_date_desc':
+      return { eventDate: -1, createdAt: -1 };
+    case 'amount_desc':
+      return { totalAmount: -1, createdAt: -1 };
+    default:
+      return { createdAt: -1 };
+  }
+}
+
+function transactionSortToMongo(sort) {
+  switch (sort) {
+    case 'oldest':
+      return { createdAt: 1 };
+    case 'amount_desc':
+      return { amount: -1, createdAt: -1 };
+    case 'amount_asc':
+      return { amount: 1, createdAt: -1 };
+    default:
+      return { createdAt: -1 };
+  }
+}
+
+function startOfMonthsAgo(count) {
+  const now = new Date();
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - (count - 1), 1));
+}
+
+function fillMonthlySeries(keys, rows, buildItem) {
+  const rowMap = new Map(rows.map((row) => [row._id, row]));
+  return keys.map((key) => buildItem(key, rowMap.get(key) || {}));
+}
+
+async function summarizeTransactions(match) {
+  const rows = await transactionsCol
+    .aggregate([
+      { $match: match },
+      { $group: { _id: '$status', count: { $sum: 1 }, amount: { $sum: '$amount' } } },
+    ])
+    .toArray();
+  const byStatus = Object.fromEntries(TRANSACTION_STATUSES.map((status) => [status, { count: 0, amount: 0 }]));
+  for (const row of rows) {
+    if (byStatus[row._id]) byStatus[row._id] = { count: row.count, amount: roundMoney(row.amount) };
+  }
+  return {
+    byStatus,
+    totalReceived: byStatus.Paid.amount,
+    successfulTransactions: byStatus.Paid.count,
+    pendingTransactions: byStatus.Pending.count,
+    pendingAmount: byStatus.Pending.amount,
+    failedTransactions: byStatus.Failed.count,
+    cancelledTransactions: byStatus.Cancelled.count,
+    refundedTransactions: byStatus.Refunded.count,
+    refundedAmount: byStatus.Refunded.amount,
+  };
+}
+
+app.post('/api/bookings', formLimiter, requireAuth, requireRole(ROLES.CUSTOMER), async (req, res) => {
+  // Only these validated fields are read. pricePerPerson / totalAmount / status / paymentStatus
+  // sent by a client are stripped by Zod and can never influence the calculation.
+  const body = parse(bookingCreateSchema, req.body);
+
+  const pkg = await findPublicPackageOrThrow(new ObjectId(body.packageId));
+  const managerProfile = await managers.findOne({ userId: pkg.managerId, status: 'active' });
+  if (!managerProfile) throw new ApiError(404, 'Catering package not found.');
+  const categoryDoc = await categories.findOne({ _id: pkg.categoryId });
+
+  if (body.guestCount < pkg.minGuests) {
+    throw new ApiError(
+      400,
+      `Guest count must be at least the package minimum of ${pkg.minGuests} guests.`,
+    );
+  }
+
+  const eventDate = new Date(body.eventDate);
+  const pricePerPerson = roundMoney(pkg.pricePerPerson);
+  const totalAmount = roundMoney(pricePerPerson * body.guestCount);
+  if (!Number.isFinite(totalAmount) || totalAmount <= 0) {
+    throw new ApiError(400, 'Could not calculate a valid booking amount.');
+  }
+
+  const now = new Date();
+  const doc = {
+    bookingCode: '',
+    customerId: req.user.id,
+    customerName: req.user.name,
+    customerEmail: req.user.email,
+    customerPhone: body.contactPhone || req.user.phone || '',
+    managerId: pkg.managerId,
+    managerBusinessName: managerProfile.businessName || '',
+    packageId: pkg._id,
+    packageSnapshot: {
+      packageId: safeId(pkg._id),
+      packageName: pkg.name,
+      packageDescription: pkg.description,
+      packageImage: pkg.image,
+      categoryId: safeId(pkg.categoryId),
+      categoryName: categoryDoc?.name || 'Catering',
+      pricePerPerson,
+      minGuests: pkg.minGuests,
+      additionalInfo: pkg.additionalInfo || '',
+      menuItems: (pkg.menuItems || []).map((item) => ({
+        name: item.name,
+        description: item.description || '',
+        category: item.category || 'Others',
+        image: item.image || '',
+      })),
+    },
+    eventType: body.eventType,
+    eventDate,
+    eventLocation: body.eventLocation,
+    guestCount: body.guestCount,
+    specialInstructions: body.specialInstructions || '',
+    pricePerPerson,
+    totalAmount,
+    status: 'Pending',
+    paymentStatus: 'Unpaid',
+    statusHistory: [
+      {
+        status: 'Pending',
+        changedBy: 'customer',
+        changedById: req.user.id,
+        changedAt: now,
+        note: 'Booking request submitted',
+      },
+    ],
+    rejectionReason: '',
+    rejectedAt: null,
+    acceptedAt: null,
+    cancelledBy: '',
+    cancellationReason: '',
+    cancelledAt: null,
+    completedAt: null,
+    paidAt: null,
+    refundedAt: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  let insertedId = null;
+  for (let attempt = 0; attempt < 3 && !insertedId; attempt += 1) {
+    doc.bookingCode = makeBookingCode();
+    try {
+      const result = await bookingsCol.insertOne(doc);
+      insertedId = result.insertedId;
+    } catch (error) {
+      if (error?.code === 11000 && attempt < 2) continue;
+      throw error;
+    }
+  }
+  if (!insertedId) throw new ApiError(500, 'Could not create the booking. Please try again.');
+
+  const created = { ...doc, _id: insertedId };
+  const eventDateText = eventDate.toISOString().slice(0, 10);
+
+  await notify({
+    userId: pkg.managerId,
+    type: 'booking_request',
+    title: 'New booking request',
+    message: `${req.user.name} requested "${pkg.name}" for ${body.guestCount} guests on ${eventDateText}.`,
+    link: `/dashboard/manager/bookings/${insertedId}`,
+  });
+
+  const managerUser = await users.findOne({ _id: pkg.managerId }, { projection: { email: 1, name: 1 } });
+  queueEmail({
+    to: managerUser?.email,
+    subject: `New booking request ${doc.bookingCode} — CaterPro`,
+    text: `You received a new booking request from ${req.user.name} for ${pkg.name} on ${eventDateText} (${body.guestCount} guests). Total: BDT ${totalAmount}. Sign in to your manager dashboard to accept or reject it.`,
+    html: emailLayout(
+      'New booking request received',
+      [
+        `Hello ${managerProfile.businessName || 'Partner'},`,
+        `${req.user.name} has requested "${pkg.name}" for ${body.guestCount} guests on ${eventDateText}.`,
+        `Event type: ${body.eventType}`,
+        `Location: ${body.eventLocation}`,
+        `Total booking amount: BDT ${totalAmount.toLocaleString('en-US')}`,
+        'Sign in to your dashboard to accept or reject this request. No payment is required to confirm.',
+      ],
+      `/dashboard/manager/bookings/${insertedId}`,
+    ),
+  });
+
+  return ok(
+    res,
+    serializeBooking(created, {
+      canCancel: true,
+      canPay: false,
+      canReview: false,
+      hasReview: false,
+      transactions: [],
+    }),
+    201,
+  );
+});
+
+app.post('/api/bookings/:id/review', formLimiter, requireAuth, requireRole(ROLES.CUSTOMER), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const bookingId = new ObjectId(id);
+  const body = parse(reviewCreateSchema, req.body);
+
+  const booking = await bookingsCol.findOne({ _id: bookingId, customerId: req.user.id });
+  if (!booking) throw new ApiError(404, 'Booking not found.');
+  if (booking.status !== 'Completed') {
+    throw new ApiError(409, 'You can review a catering service only after the event is completed.');
+  }
+  if (booking.paymentStatus !== 'Paid') {
+    throw new ApiError(409, 'Please complete the full payment before submitting a review.');
+  }
+
+  const existing = await reviewsCol.findOne({ bookingId });
+  if (existing) throw new ApiError(409, 'You have already reviewed this booking.');
+
+  const now = new Date();
+  const doc = {
+    bookingId,
+    packageId: optionObjectId(booking.packageId, 'packageId'),
+    managerId: booking.managerId,
+    customerId: req.user.id,
+    customerName: req.user.name,
+    customerImage: req.user.image || '',
+    packageName: booking.packageSnapshot?.packageName || '',
+    managerBusinessName: booking.managerBusinessName || '',
+    rating: body.rating,
+    comment: body.comment,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  let result;
+  try {
+    result = await reviewsCol.insertOne(doc);
+  } catch (error) {
+    if (error?.code === 11000) throw new ApiError(409, 'You have already reviewed this booking.');
+    throw error;
+  }
+
+  await notify({
+    userId: booking.managerId,
+    type: 'new_review',
+    title: 'New customer review',
+    message: `${req.user.name} rated "${doc.packageName}" ${body.rating}/5.`,
+    link: '/dashboard/manager/packages',
+  });
+
+  return ok(res, serializeReview({ ...doc, _id: result.insertedId }), 201);
+});
+
+app.post('/api/bookings/:id/report', formLimiter, requireAuth, async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const bookingId = new ObjectId(id);
+  const body = parse(reportCreateSchema, req.body);
+
+  const booking = await bookingsCol.findOne({ _id: bookingId });
+  if (!booking) throw new ApiError(404, 'Booking not found.');
+
+  const isOwnerCustomer = booking.customerId === req.user.id;
+  const isOwnerManager = booking.managerId === req.user.id;
+  if (!isOwnerCustomer && !isOwnerManager && req.user.role !== ROLES.ADMIN) {
+    throw new ApiError(403, 'You can only report an issue on your own booking.');
+  }
+
+  const existingOpen = await reportsCol.findOne({ bookingId, reportedBy: req.user.id, status: 'Open' });
+  if (existingOpen) throw new ApiError(409, 'You already have an open report for this booking.');
+
+  const now = new Date();
+  const doc = {
+    bookingId,
+    bookingCode: booking.bookingCode,
+    reportedBy: req.user.id,
+    reporterRole: req.user.role,
+    reporterName: req.user.name,
+    reason: body.reason,
+    details: body.details,
+    status: 'Open',
+    adminNote: '',
+    resolvedBy: '',
+    resolvedAt: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const result = await reportsCol.insertOne(doc);
+
+  await notifyAdmins({
+    type: 'booking_report',
+    title: 'Booking issue reported',
+    message: `${req.user.name} reported an issue on booking ${booking.bookingCode}: ${body.reason}`,
+    link: '/dashboard/admin/bookings',
+  });
+
+  return ok(
+    res,
+    {
+      id: safeId(result.insertedId),
+      bookingId: safeId(bookingId),
+      bookingCode: booking.bookingCode,
+      reason: doc.reason,
+      details: doc.details,
+      status: doc.status,
+      createdAt: doc.createdAt,
+    },
+    201,
+  );
+});
+
+function buildQuotationPdf({ booking }) {
+  return new Promise((resolve, reject) => {
+    try {
+      const doc = new PDFDocument({
+        size: 'A4',
+        margin: 50,
+        info: {
+          Title: `CaterPro Catering Quotation ${booking.bookingCode}`,
+          Author: 'CaterPro',
+          Subject: 'Approved Catering Quotation',
+        },
+      });
+      const chunks = [];
+      doc.on('data', (chunk) => chunks.push(chunk));
+      doc.on('end', () => resolve(Buffer.concat(chunks)));
+      doc.on('error', reject);
+
+      const GREEN = '#14532d';
+      const GOLD = '#b45309';
+      const DARK = '#0f172a';
+      const SLATE = '#334155';
+      const MUTED = '#64748b';
+      const LINE = '#e2e8f0';
+      const pageWidth = doc.page.width - 100;
+      let y = 0;
+
+      const ensureSpace = (needed = 70) => {
+        if (y + needed > doc.page.height - 70) {
+          doc.addPage();
+          y = 56;
+        }
+      };
+      const drawLabelValue = (label, value, x, width) => {
+        doc.font('Helvetica-Bold').fontSize(8.5).fillColor(MUTED).text(label.toUpperCase(), x, y, { width });
+        doc.moveDown(0.25);
+        doc.font('Helvetica').fontSize(10.5).fillColor(DARK).text(String(value || '—'), x, doc.y, { width });
+      };
+
+      // Header band
+      doc.rect(0, 0, doc.page.width, 112).fill(GREEN);
+      doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(28).text('CaterPro', 50, 34);
+      doc.font('Helvetica').fontSize(10).fillColor('#bbf7d0').text('Catering Service Management Platform', 50, 72);
+      doc.font('Helvetica-Bold').fontSize(12).fillColor('#fde68a').text('CATERING QUOTATION', 330, 44, {
+        width: 215,
+        align: 'right',
+      });
+      doc.font('Helvetica').fontSize(9.5).fillColor('#ffffff').text(booking.bookingCode, 330, 64, {
+        width: 215,
+        align: 'right',
+      });
+      doc.fontSize(9).fillColor('#d1fae5').text(new Date(booking.createdAt).toLocaleDateString('en-GB'), 330, 80, {
+        width: 215,
+        align: 'right',
+      });
+
+      y = 136;
+      doc.font('Helvetica-Bold').fontSize(9).fillColor(GOLD).text('APPROVED BOOKING QUOTATION', 50, y);
+      y += 20;
+      doc.font('Helvetica-Bold').fontSize(19).fillColor(DARK).text(booking.packageSnapshot?.packageName || 'Catering Package', 50, y, {
+        width: pageWidth,
+      });
+      y = doc.y + 8;
+      doc.font('Helvetica').fontSize(9.5).fillColor(MUTED).text(
+        `Booking status: ${booking.status}   |   Payment status: ${booking.paymentStatus}   |   Payment terms: Full payment after service completion`,
+        50,
+        y,
+        { width: pageWidth },
+      );
+      y = doc.y + 18;
+
+      // Customer & manager cards
+      const cardWidth = (pageWidth - 16) / 2;
+      const cardTop = y;
+      doc.roundedRect(50, cardTop, cardWidth, 86, 8).fillAndStroke('#f8fafc', LINE);
+      doc.roundedRect(50 + cardWidth + 16, cardTop, cardWidth, 86, 8).fillAndStroke('#f8fafc', LINE);
+      doc.font('Helvetica-Bold').fontSize(8.5).fillColor(GOLD).text('PREPARED FOR', 64, cardTop + 14, { width: cardWidth - 28 });
+      doc.font('Helvetica-Bold').fontSize(11).fillColor(DARK).text(booking.customerName || 'Customer', 64, cardTop + 32, { width: cardWidth - 28 });
+      doc.font('Helvetica').fontSize(9.5).fillColor(SLATE).text(booking.customerEmail || '', 64, cardTop + 49, { width: cardWidth - 28 });
+      doc.font('Helvetica').fontSize(9.5).fillColor(SLATE).text(booking.customerPhone || '', 64, cardTop + 63, { width: cardWidth - 28 });
+
+      const rightX = 50 + cardWidth + 30;
+      doc.font('Helvetica-Bold').fontSize(8.5).fillColor(GOLD).text('CATERING PARTNER', rightX, cardTop + 14, { width: cardWidth - 28 });
+      doc.font('Helvetica-Bold').fontSize(11).fillColor(DARK).text(booking.managerBusinessName || 'CaterPro Partner', rightX, cardTop + 32, { width: cardWidth - 28 });
+      doc.font('Helvetica').fontSize(9.5).fillColor(SLATE).text(`Package category: ${booking.packageSnapshot?.categoryName || 'Catering'}`, rightX, cardTop + 49, { width: cardWidth - 28 });
+      doc.font('Helvetica').fontSize(9.5).fillColor(SLATE).text(`Quotation ref: ${booking.bookingCode}`, rightX, cardTop + 63, { width: cardWidth - 28 });
+
+      y = cardTop + 106;
+
+      // Event details
+      doc.font('Helvetica-Bold').fontSize(12).fillColor(DARK).text('Event Details', 50, y);
+      y = doc.y + 12;
+      const colWidth = (pageWidth - 20) / 3;
+      drawLabelValue('Event type', booking.eventType, 50, colWidth);
+      drawLabelValue('Event date', new Date(booking.eventDate).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }), 50 + colWidth + 10, colWidth);
+      drawLabelValue('Guest count', `${booking.guestCount} guests`, 50 + (colWidth + 10) * 2, colWidth);
+      y += 58;
+      drawLabelValue('Event location', booking.eventLocation, 50, pageWidth);
+      y += 58;
+      drawLabelValue('Special instructions', booking.specialInstructions || 'None', 50, pageWidth);
+      y += 66;
+
+      doc.moveTo(50, y).lineTo(50 + pageWidth, y).strokeColor(LINE).lineWidth(1).stroke();
+      y += 18;
+
+      // Included menu items
+      ensureSpace(90);
+      doc.font('Helvetica-Bold').fontSize(12).fillColor(DARK).text('Package & Included Menu Items', 50, y);
+      y = doc.y + 10;
+      if (booking.packageSnapshot?.packageDescription) {
+        doc.font('Helvetica').fontSize(9.5).fillColor(MUTED).text(booking.packageSnapshot.packageDescription, 50, y, { width: pageWidth });
+        y = doc.y + 10;
+      }
+      const menuItems = booking.packageSnapshot?.menuItems || [];
+      menuItems.forEach((item, index) => {
+        ensureSpace(50);
+        doc.font('Helvetica-Bold').fontSize(10).fillColor(DARK).text(`${index + 1}. ${item.name}`, 52, y, { width: pageWidth - 2 });
+        y = doc.y + 2;
+        doc.font('Helvetica-Oblique').fontSize(8.5).fillColor(GOLD).text(item.category || 'Others', 64, y);
+        y = doc.y + 2;
+        doc.font('Helvetica').fontSize(9).fillColor(SLATE).text(item.description || '', 64, y, { width: pageWidth - 16 });
+        y = doc.y + 9;
+      });
+      if (!menuItems.length) {
+        doc.font('Helvetica').fontSize(9.5).fillColor(MUTED).text('Menu items are listed in your booking details.', 50, y);
+        y = doc.y + 12;
+      }
+
+      if (booking.packageSnapshot?.additionalInfo) {
+        ensureSpace(60);
+        doc.font('Helvetica-Bold').fontSize(9).fillColor(MUTED).text('ADDITIONAL INFORMATION', 50, y);
+        y = doc.y + 3;
+        doc.font('Helvetica').fontSize(9).fillColor(SLATE).text(booking.packageSnapshot.additionalInfo, 50, y, { width: pageWidth });
+        y = doc.y + 10;
+      }
+
+      // Pricing box
+      ensureSpace(170);
+      y += 6;
+      doc.moveTo(50, y).lineTo(50 + pageWidth, y).strokeColor(LINE).lineWidth(1).stroke();
+      y += 18;
+      doc.font('Helvetica-Bold').fontSize(12).fillColor(DARK).text('Pricing Summary', 50, y);
+      y += 24;
+
+      const priceRows = [
+        ['Package price per person', `BDT ${Number(booking.pricePerPerson).toLocaleString('en-US')}`],
+        ['Number of guests', `${booking.guestCount}`],
+        ['Total booking amount', `BDT ${Number(booking.totalAmount).toLocaleString('en-US')}`],
+      ];
+      priceRows.forEach(([label, value], index) => {
+        const isTotal = index === priceRows.length - 1;
+        if (isTotal) {
+          doc.roundedRect(50, y - 6, pageWidth, 34, 7).fill('#f0fdf4');
+          doc.font('Helvetica-Bold').fontSize(12).fillColor(GREEN);
+        } else {
+          doc.font('Helvetica').fontSize(10.5).fillColor(SLATE);
+        }
+        doc.text(label, 64, y, { width: pageWidth - 150 });
+        doc.text(value, 50 + pageWidth - 200, y, { width: 186, align: 'right' });
+        y += isTotal ? 38 : 24;
+      });
+
+      y += 8;
+      doc.font('Helvetica-Bold').fontSize(9).fillColor(MUTED).text('PAYMENT TERMS', 50, y);
+      y = doc.y + 4;
+      doc.font('Helvetica').fontSize(9.2).fillColor(SLATE).text(
+        'CaterPro follows a Pay After Service Completion model. The full quoted amount becomes payable online only after the catering manager marks the event as Completed. No advance, partial payment, negotiation, or extra quotation is involved. The server recalculates the total as package price per person × guest count.',
+        50,
+        y,
+        { width: pageWidth, lineGap: 2.5 },
+      );
+      y = doc.y + 24;
+
+      // Footer
+      doc.moveTo(50, doc.page.height - 62).lineTo(50 + pageWidth, doc.page.height - 62).strokeColor(LINE).lineWidth(1).stroke();
+      doc.font('Helvetica').fontSize(8.5).fillColor(MUTED).text(
+        `Generated by CaterPro on ${new Date().toLocaleString('en-GB')}  •  ${booking.bookingCode}  •  This is a system-generated quotation.`,
+        50,
+        doc.page.height - 48,
+        { width: pageWidth, align: 'center' },
+      );
+
+      doc.end();
+    } catch (error) {
+      reject(error);
+    }
+  });
+}
+
+app.get('/api/bookings/:id/quotation', requireAuth, async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const booking = await bookingsCol.findOne({ _id: new ObjectId(id) });
+  if (!booking) throw new ApiError(404, 'Booking not found.');
+
+  const isCustomer = booking.customerId === req.user.id;
+  const isManager = booking.managerId === req.user.id;
+  if (!isCustomer && !isManager && req.user.role !== ROLES.ADMIN) {
+    throw new ApiError(403, 'You do not have permission to access this quotation.');
+  }
+  if (!ACCEPTED_EVENT_STATUSES.includes(booking.status)) {
+    throw new ApiError(409, 'A quotation is available only after the booking request has been confirmed.');
+  }
+
+  const pdfBuffer = await buildQuotationPdf({ booking });
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `attachment; filename="CaterPro-Quotation-${booking.bookingCode}.pdf"`);
+  res.setHeader('Content-Length', pdfBuffer.length);
+  res.setHeader('Cache-Control', 'no-store');
+  return res.send(pdfBuffer);
+});
+
+/* ============================================================================
