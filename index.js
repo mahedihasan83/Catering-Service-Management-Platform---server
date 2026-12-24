@@ -4226,3 +4226,1441 @@ app.get('/api/manager/payments/:transactionId', requireAuth, requireRole(ROLES.M
 });
 
 /* ============================================================================
+ * 19. ADMIN DASHBOARD APIs
+ * ========================================================================== */
+
+app.get('/api/admin/overview', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const monthKeys = lastNMonthKeys(12);
+  const monthStart = startOfMonthsAgo(12);
+  const activeIds = await getActiveManagerIds();
+
+  const [
+    roleRows,
+    managerStatusRows,
+    totalPackages,
+    publishedPackages,
+    [bookingFacets],
+    transactionSummary,
+    monthlyRevenueRows,
+    monthlyBookingRows,
+    topPackages,
+    categoryDistributionRows,
+    recentBookings,
+    pendingApplications,
+    openReports,
+  ] = await Promise.all([
+    users.aggregate([{ $group: { _id: '$role', count: { $sum: 1 } } }]).toArray(),
+    managers.aggregate([{ $group: { _id: '$status', count: { $sum: 1 } } }]).toArray(),
+    packagesCol.countDocuments({ isDeleted: { $ne: true } }),
+    packagesCol.countDocuments({
+      isPublished: true,
+      isDeleted: { $ne: true },
+      managerId: { $in: activeIds },
+    }),
+    bookingsCol
+      .aggregate([
+        {
+          $facet: {
+            totals: [
+              {
+                $group: {
+                  _id: null,
+                  totalBookings: { $sum: 1 },
+                  pendingRequests: { $sum: { $cond: [{ $eq: ['$status', 'Pending'] }, 1, 0] } },
+                  confirmedBookings: { $sum: { $cond: [{ $in: ['$status', CONFIRMED_LIKE_STATUSES] }, 1, 0] } },
+                  completedEvents: { $sum: { $cond: [{ $eq: ['$status', 'Completed'] }, 1, 0] } },
+                  awaitingPaymentCount: {
+                    $sum: {
+                      $cond: [
+                        { $and: [{ $eq: ['$status', 'Completed'] }, { $in: ['$paymentStatus', AWAITING_PAYMENT_STATUSES] }] },
+                        1,
+                        0,
+                      ],
+                    },
+                  },
+                  awaitingPaymentAmount: {
+                    $sum: {
+                      $cond: [
+                        { $and: [{ $eq: ['$status', 'Completed'] }, { $in: ['$paymentStatus', AWAITING_PAYMENT_STATUSES] }] },
+                        '$totalAmount',
+                        0,
+                      ],
+                    },
+                  },
+                },
+              },
+            ],
+            byStatus: [{ $group: { _id: '$status', count: { $sum: 1 } } }],
+            byPaymentStatus: [
+              { $group: { _id: '$paymentStatus', count: { $sum: 1 }, amount: { $sum: '$totalAmount' } } },
+            ],
+          },
+        },
+      ])
+      .toArray(),
+    summarizeTransactions({}),
+    transactionsCol
+      .aggregate([
+        { $match: { status: 'Paid', paidAt: { $gte: monthStart } } },
+        {
+          $group: {
+            _id: { $dateToString: { format: '%Y-%m', date: '$paidAt', timezone: 'UTC' } },
+            revenue: { $sum: '$amount' },
+            transactions: { $sum: 1 },
+          },
+        },
+      ])
+      .toArray(),
+    bookingsCol
+      .aggregate([
+        { $match: { createdAt: { $gte: monthStart } } },
+        {
+          $group: {
+            _id: { $dateToString: { format: '%Y-%m', date: '$createdAt', timezone: 'UTC' } },
+            bookings: { $sum: 1 },
+            completed: { $sum: { $cond: [{ $eq: ['$status', 'Completed'] }, 1, 0] } },
+          },
+        },
+      ])
+      .toArray(),
+    bookingsCol
+      .aggregate([
+        {
+          $group: {
+            _id: '$packageId',
+            packageName: { $first: '$packageSnapshot.packageName' },
+            managerBusinessName: { $first: '$managerBusinessName' },
+            bookings: { $sum: 1 },
+            completedEvents: { $sum: { $cond: [{ $eq: ['$status', 'Completed'] }, 1, 0] } },
+            paidRevenue: { $sum: { $cond: [{ $eq: ['$paymentStatus', 'Paid'] }, '$totalAmount', 0] } },
+          },
+        },
+        { $sort: { bookings: -1, paidRevenue: -1 } },
+        { $limit: 5 },
+      ])
+      .toArray(),
+    categories
+      .aggregate([
+        {
+          $lookup: {
+            from: 'packages',
+            let: { categoryId: '$_id' },
+            pipeline: [
+              {
+                $match: {
+                  $expr: { $eq: ['$categoryId', '$$categoryId'] },
+                  isDeleted: { $ne: true },
+                },
+              },
+              { $count: 'count' },
+            ],
+            as: 'packageStats',
+          },
+        },
+        {
+          $project: {
+            name: 1,
+            isActive: 1,
+            packageCount: { $ifNull: [{ $arrayElemAt: ['$packageStats.count', 0] }, 0] },
+          },
+        },
+        { $sort: { packageCount: -1, name: 1 } },
+      ])
+      .toArray(),
+    bookingsCol.find({}).sort({ createdAt: -1 }).limit(5).toArray(),
+    applicationsCol.countDocuments({ status: 'Pending' }),
+    reportsCol.countDocuments({ status: 'Open' }),
+  ]);
+
+  const roleCounts = { customer: 0, manager: 0, admin: 0 };
+  for (const row of roleRows) {
+    const role = ALL_ROLES.includes(row._id) ? row._id : ROLES.CUSTOMER;
+    roleCounts[role] += row.count;
+  }
+  const managerStatusCounts = { active: 0, inactive: 0 };
+  for (const row of managerStatusRows) if (row._id in managerStatusCounts) managerStatusCounts[row._id] = row.count;
+
+  const totals = bookingFacets?.totals?.[0] || {
+    totalBookings: 0,
+    pendingRequests: 0,
+    confirmedBookings: 0,
+    completedEvents: 0,
+    awaitingPaymentCount: 0,
+    awaitingPaymentAmount: 0,
+  };
+
+  const bookingPaymentByStatus = Object.fromEntries(PAYMENT_STATUSES.map((status) => [status, { count: 0, amount: 0 }]));
+  for (const row of bookingFacets?.byPaymentStatus || []) {
+    if (bookingPaymentByStatus[row._id]) {
+      bookingPaymentByStatus[row._id] = { count: row.count, amount: roundMoney(row.amount) };
+    }
+  }
+
+  return ok(res, {
+    stats: {
+      totalCustomers: roleCounts.customer,
+      totalManagers: roleCounts.manager,
+      activeManagers: managerStatusCounts.active,
+      inactiveManagers: managerStatusCounts.inactive,
+      totalAdmins: roleCounts.admin,
+      totalUsers: roleCounts.customer + roleCounts.manager + roleCounts.admin,
+      totalPackages,
+      publishedPackages,
+      totalBookings: totals.totalBookings,
+      pendingRequests: totals.pendingRequests,
+      confirmedBookings: totals.confirmedBookings,
+      totalCompletedEvents: totals.completedEvents,
+      completedEventsAwaitingPayment: totals.awaitingPaymentCount,
+      awaitingPaymentAmount: roundMoney(totals.awaitingPaymentAmount),
+      totalRevenueReceived: transactionSummary.totalReceived,
+      successfulTransactions: transactionSummary.successfulTransactions,
+      pendingPartnerApplications: pendingApplications,
+      openReports,
+    },
+    bookingStatusDistribution: (bookingFacets?.byStatus || []).map((row) => ({ status: row._id, count: row.count })),
+    bookingPaymentStatusDistribution: PAYMENT_STATUSES.map((status) => ({
+      paymentStatus: status,
+      count: bookingPaymentByStatus[status].count,
+      amount: bookingPaymentByStatus[status].amount,
+    })),
+    transactionSummary,
+    monthlyRevenue: fillMonthlySeries(monthKeys, monthlyRevenueRows, (month, row) => ({
+      month,
+      revenue: roundMoney(row.revenue || 0),
+      transactions: row.transactions || 0,
+    })),
+    monthlyBookings: fillMonthlySeries(monthKeys, monthlyBookingRows, (month, row) => ({
+      month,
+      bookings: row.bookings || 0,
+      completed: row.completed || 0,
+    })),
+    topPackages: topPackages.map((row) => ({
+      packageId: safeId(row._id),
+      packageName: row.packageName || 'Catering Package',
+      managerBusinessName: row.managerBusinessName || '',
+      bookings: row.bookings,
+      completedEvents: row.completedEvents,
+      paidRevenue: roundMoney(row.paidRevenue || 0),
+    })),
+    categoryDistribution: categoryDistributionRows.map((row) => ({
+      categoryId: safeId(row._id),
+      name: row.name,
+      isActive: row.isActive !== false,
+      packageCount: row.packageCount || 0,
+    })),
+    recentBookings: recentBookings.map((booking) => serializeBooking(booking)),
+  });
+});
+
+/* ------------------------ Admin: Manage Managers -------------------------- */
+
+app.get('/api/admin/managers', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const q = parse(adminManagerQuerySchema, req.query);
+  const skip = (q.page - 1) * q.limit;
+  const pipeline = [];
+
+  if (q.status && q.status !== 'all') pipeline.push({ $match: { status: q.status } });
+  pipeline.push(
+    { $lookup: { from: 'user', localField: 'userId', foreignField: '_id', as: 'userDoc' } },
+    { $unwind: { path: '$userDoc', preserveNullAndEmptyArrays: true } },
+  );
+  if (q.search) {
+    pipeline.push({
+      $match: {
+        $or: [
+          { businessName: { $regex: escapeRegex(q.search), $options: 'i' } },
+          { 'userDoc.name': { $regex: escapeRegex(q.search), $options: 'i' } },
+          { 'userDoc.email': { $regex: escapeRegex(q.search), $options: 'i' } },
+        ],
+      },
+    });
+  }
+  pipeline.push(
+    {
+      $lookup: {
+        from: 'packages',
+        let: { managerId: '$userId' },
+        pipeline: [
+          {
+            $match: {
+              $expr: { $eq: ['$managerId', '$$managerId'] },
+              isDeleted: { $ne: true },
+            },
+          },
+          { $count: 'count' },
+        ],
+        as: 'packageStats',
+      },
+    },
+    {
+      $lookup: {
+        from: 'bookings',
+        let: { managerId: '$userId' },
+        pipeline: [
+          { $match: { $expr: { $eq: ['$managerId', '$$managerId'] } } },
+          {
+            $group: {
+              _id: null,
+              totalBookings: { $sum: 1 },
+              completedEvents: { $sum: { $cond: [{ $eq: ['$status', 'Completed'] }, 1, 0] } },
+            },
+          },
+        ],
+        as: 'bookingStats',
+      },
+    },
+    {
+      $lookup: {
+        from: 'transactions',
+        let: { managerId: '$userId' },
+        pipeline: [
+          {
+            $match: {
+              $expr: { $and: [{ $eq: ['$managerId', '$$managerId'] }, { $eq: ['$status', 'Paid'] }] },
+            },
+          },
+          { $group: { _id: null, totalRevenueReceived: { $sum: '$amount' }, successfulTransactions: { $sum: 1 } } },
+        ],
+        as: 'revenueStats',
+      },
+    },
+    {
+      $addFields: {
+        packageCount: { $ifNull: [{ $arrayElemAt: ['$packageStats.count', 0] }, 0] },
+        totalBookings: { $ifNull: [{ $arrayElemAt: ['$bookingStats.totalBookings', 0] }, 0] },
+        completedEvents: { $ifNull: [{ $arrayElemAt: ['$bookingStats.completedEvents', 0] }, 0] },
+        totalRevenueReceived: { $ifNull: [{ $arrayElemAt: ['$revenueStats.totalRevenueReceived', 0] }, 0] },
+        successfulTransactions: { $ifNull: [{ $arrayElemAt: ['$revenueStats.successfulTransactions', 0] }, 0] },
+      },
+    },
+    { $project: { packageStats: 0, bookingStats: 0, revenueStats: 0 } },
+    { $sort: { createdAt: -1 } },
+    {
+      $facet: {
+        data: [{ $skip: skip }, { $limit: q.limit }],
+        total: [{ $count: 'count' }],
+      },
+    },
+  );
+
+  const [result] = await managers.aggregate(pipeline).toArray();
+  const data = (result?.data || []).map((doc) => ({
+    ...serializeManagerProfile(doc),
+    user: doc.userDoc ? serializeUser(doc.userDoc) : null,
+    stats: {
+      packageCount: doc.packageCount || 0,
+      totalBookings: doc.totalBookings || 0,
+      completedEvents: doc.completedEvents || 0,
+      totalRevenueReceived: roundMoney(doc.totalRevenueReceived || 0),
+      successfulTransactions: doc.successfulTransactions || 0,
+    },
+  }));
+
+  return ok(res, data, 200, { pagination: paginationMeta(result?.total?.[0]?.count || 0, q.page, q.limit) });
+});
+
+app.post('/api/admin/managers', formLimiter, requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const body = parse(adminCreateManagerSchema, req.body);
+  const existing = await users.findOne({ email: body.email });
+  if (existing) throw new ApiError(409, 'An account with this email already exists.');
+
+  let signUpResult;
+  try {
+    signUpResult = await auth.api.signUpEmail({
+      body: { name: body.name, email: body.email, password: body.password },
+    });
+  } catch (error) {
+    const message = String(error?.body?.message || error?.message || 'Could not create the manager account.');
+    if (/exist/i.test(message)) throw new ApiError(409, 'An account with this email already exists.');
+    console.error('[admin] Manager sign-up failed:', message);
+    throw new ApiError(400, message);
+  }
+
+  const userId = signUpResult?.user?.id;
+  if (!userId) throw new ApiError(500, 'Could not create the manager account. Please try again.');
+
+  try {
+    const now = new Date();
+    await users.updateOne(
+      { _id: userId },
+      {
+        $set: {
+          role: ROLES.MANAGER,
+          emailVerified: true,
+          phone: body.contactNumber,
+          address: body.address || '',
+          updatedAt: now,
+        },
+      },
+    );
+    // Do not leave a stray session created by the server-side sign-up call.
+    await sessions.deleteMany({ userId });
+
+    const profile = await ensureManagerProfile(
+      { id: userId, name: body.name, phone: body.contactNumber, address: body.address || '', image: body.businessImage || '' },
+      {
+        businessName: body.businessName,
+        description: body.description || '',
+        contactNumber: body.contactNumber,
+        address: body.address || '',
+        businessImage: body.businessImage || '',
+      },
+    );
+    const userDoc = await users.findOne({ _id: userId });
+
+    await notify({
+      userId,
+      type: 'account_created',
+      title: 'Your catering partner account is ready',
+      message: 'An administrator created a manager account for your catering business. Sign in to complete your business profile and publish packages.',
+      link: '/dashboard/manager/profile',
+    });
+    queueEmail({
+      to: body.email,
+      subject: 'Your CaterPro catering partner account is ready',
+      text: `Hello ${body.name}, an administrator created a catering manager account for ${body.businessName}. Sign in at ${PRIMARY_CLIENT_URL}/login with your email and the password shared with you by the admin.`,
+      html: emailLayout(
+        'Your catering partner account is ready',
+        [
+          `Hello ${body.name},`,
+          `An administrator created a catering manager account for "${body.businessName}".`,
+          'You can now sign in with your email and the password shared with you by the admin, then start publishing your catering packages.',
+        ],
+        '/login',
+      ),
+    });
+
+    return ok(
+      res,
+      { manager: { ...serializeManagerProfile(profile), user: serializeUser(userDoc) } },
+      201,
+    );
+  } catch (error) {
+    // Compensating cleanup because standalone MongoDB does not support multi-document transactions.
+    await Promise.allSettled([
+      users.deleteOne({ _id: userId }),
+      sessions.deleteMany({ userId }),
+      accounts.deleteMany({ userId }),
+      verifications.deleteMany({ userId }),
+      managers.deleteOne({ userId }),
+    ]);
+    console.error('[admin] Manager creation rolled back:', error.message);
+    if (error instanceof ApiError) throw error;
+    throw new ApiError(500, 'Could not finish creating the manager account. Please try again.');
+  }
+});
+
+app.get('/api/admin/managers/:id', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const { id } = parse(z.object({ id: z.string().trim().min(1).max(128) }), req.params);
+  const managerDoc = await managers.findOne({ userId: id });
+  if (!managerDoc) throw new ApiError(404, 'Catering manager not found.');
+  const userDoc = await users.findOne({ _id: id });
+
+  const [packageDocs, recentBookings, bookingStatsRows, revenueRows, ratingRows] = await Promise.all([
+    packagesCol.find({ managerId: id, isDeleted: { $ne: true } }).sort({ createdAt: -1 }).limit(50).toArray(),
+    bookingsCol.find({ managerId: id }).sort({ createdAt: -1 }).limit(10).toArray(),
+    bookingsCol
+      .aggregate([
+        { $match: { managerId: id } },
+        {
+          $group: {
+            _id: null,
+            totalBookings: { $sum: 1 },
+            completedEvents: { $sum: { $cond: [{ $eq: ['$status', 'Completed'] }, 1, 0] } },
+            awaitingPaymentCount: {
+              $sum: {
+                $cond: [
+                  { $and: [{ $eq: ['$status', 'Completed'] }, { $in: ['$paymentStatus', AWAITING_PAYMENT_STATUSES] }] },
+                  1,
+                  0,
+                ],
+              },
+            },
+            awaitingPaymentAmount: {
+              $sum: {
+                $cond: [
+                  { $and: [{ $eq: ['$status', 'Completed'] }, { $in: ['$paymentStatus', AWAITING_PAYMENT_STATUSES] }] },
+                  '$totalAmount',
+                  0,
+                ],
+              },
+            },
+          },
+        },
+      ])
+      .toArray(),
+    transactionsCol
+      .aggregate([
+        { $match: { managerId: id, status: 'Paid' } },
+        { $group: { _id: null, totalRevenueReceived: { $sum: '$amount' }, successfulTransactions: { $sum: 1 } } },
+      ])
+      .toArray(),
+    reviewsCol
+      .aggregate([
+        { $match: { managerId: id } },
+        { $group: { _id: null, averageRating: { $avg: '$rating' }, reviewCount: { $sum: 1 } } },
+      ])
+      .toArray(),
+  ]);
+
+  const packages = await decoratePackageDocs(packageDocs, { managerMode: 'none' });
+  const bookingStats = bookingStatsRows[0] || {};
+  const revenue = revenueRows[0] || {};
+
+  return ok(res, {
+    manager: { ...serializeManagerProfile(managerDoc), user: userDoc ? serializeUser(userDoc) : null },
+    stats: {
+      packageCount: packages.length,
+      totalBookings: bookingStats.totalBookings || 0,
+      completedEvents: bookingStats.completedEvents || 0,
+      awaitingPaymentCount: bookingStats.awaitingPaymentCount || 0,
+      awaitingPaymentAmount: roundMoney(bookingStats.awaitingPaymentAmount || 0),
+      totalRevenueReceived: roundMoney(revenue.totalRevenueReceived || 0),
+      successfulTransactions: revenue.successfulTransactions || 0,
+      averageRating: roundRating(ratingRows[0]?.averageRating || 0),
+      reviewCount: ratingRows[0]?.reviewCount || 0,
+    },
+    packages,
+    recentBookings: recentBookings.map((booking) => serializeBooking(booking)),
+  });
+});
+
+app.patch('/api/admin/managers/:id', formLimiter, requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const { id } = parse(z.object({ id: z.string().trim().min(1).max(128) }), req.params);
+  const body = parse(managerAdminUpdateSchema, req.body);
+  const update = {};
+  for (const key of ['businessName', 'description', 'contactNumber', 'address', 'businessImage']) {
+    if (body[key] !== undefined) update[key] = body[key];
+  }
+  if (!Object.keys(update).length) throw new ApiError(400, 'No business fields were provided to update.');
+  update.updatedAt = new Date();
+  const updated = await managers.findOneAndUpdate({ userId: id }, { $set: update }, { returnDocument: 'after' });
+  if (!updated) throw new ApiError(404, 'Catering manager not found.');
+  return ok(res, serializeManagerProfile(updated));
+});
+
+app.patch('/api/admin/managers/:id/status', formLimiter, requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const { id } = parse(z.object({ id: z.string().trim().min(1).max(128) }), req.params);
+  const body = parse(managerStatusSchema, req.body);
+  const managerDoc = await managers.findOne({ userId: id });
+  if (!managerDoc) throw new ApiError(404, 'Catering manager not found.');
+
+  const now = new Date();
+  const updated = await managers.findOneAndUpdate(
+    { userId: id },
+    { $set: { status: body.status, updatedAt: now } },
+    { returnDocument: 'after' },
+  );
+
+  if (body.status === 'inactive') {
+    // Deleting auth sessions immediately logs the manager out of BetterAuth too.
+    await sessions.deleteMany({ userId: id });
+  }
+
+  await notify({
+    userId: id,
+    type: 'manager_status_changed',
+    title: body.status === 'active' ? 'Manager account activated' : 'Manager account deactivated',
+    message:
+      body.status === 'active'
+        ? 'Your catering manager account has been activated by an admin. You can now manage packages and bookings.'
+        : 'Your catering manager account has been deactivated by an admin. Please contact the platform admin.',
+    link: body.status === 'active' ? '/dashboard/manager' : '/',
+  });
+
+  return ok(res, serializeManagerProfile(updated));
+});
+
+/* ------------------------ Admin: Manage Customers ------------------------- */
+
+app.get('/api/admin/customers', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const q = parse(adminCustomerQuerySchema, req.query);
+  const skip = (q.page - 1) * q.limit;
+  const pipeline = [{ $match: { role: ROLES.CUSTOMER } }];
+  if (q.search) {
+    pipeline.push({
+      $match: {
+        $or: [
+          { name: { $regex: escapeRegex(q.search), $options: 'i' } },
+          { email: { $regex: escapeRegex(q.search), $options: 'i' } },
+        ],
+      },
+    });
+  }
+  pipeline.push(
+    {
+      $lookup: {
+        from: 'bookings',
+        let: { customerId: '$_id' },
+        pipeline: [
+          { $match: { $expr: { $eq: ['$customerId', '$$customerId'] } } },
+          {
+            $group: {
+              _id: null,
+              totalBookings: { $sum: 1 },
+              completedEvents: { $sum: { $cond: [{ $eq: ['$status', 'Completed'] }, 1, 0] } },
+              totalPaid: { $sum: { $cond: [{ $eq: ['$paymentStatus', 'Paid'] }, '$totalAmount', 0] } },
+            },
+          },
+        ],
+        as: 'bookingStats',
+      },
+    },
+    {
+      $addFields: {
+        totalBookings: { $ifNull: [{ $arrayElemAt: ['$bookingStats.totalBookings', 0] }, 0] },
+        completedEvents: { $ifNull: [{ $arrayElemAt: ['$bookingStats.completedEvents', 0] }, 0] },
+        totalPaid: { $ifNull: [{ $arrayElemAt: ['$bookingStats.totalPaid', 0] }, 0] },
+      },
+    },
+    { $project: { bookingStats: 0 } },
+    { $sort: { createdAt: -1 } },
+    { $facet: { data: [{ $skip: skip }, { $limit: q.limit }], total: [{ $count: 'count' }] } },
+  );
+
+  const [result] = await users.aggregate(pipeline).toArray();
+  const data = (result?.data || []).map((doc) => ({
+    ...serializeUser(doc),
+    stats: {
+      totalBookings: doc.totalBookings || 0,
+      completedEvents: doc.completedEvents || 0,
+      totalPaid: roundMoney(doc.totalPaid || 0),
+    },
+  }));
+  return ok(res, data, 200, { pagination: paginationMeta(result?.total?.[0]?.count || 0, q.page, q.limit) });
+});
+
+app.get('/api/admin/customers/:id', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const { id } = parse(z.object({ id: z.string().trim().min(1).max(128) }), req.params);
+  const userDoc = await users.findOne({ _id: id });
+  if (!userDoc) throw new ApiError(404, 'User not found.');
+
+  const [bookingStatsRows, revenueRows, recentBookings, wishlistCount, managerProfile] = await Promise.all([
+    bookingsCol
+      .aggregate([
+        { $match: { customerId: id } },
+        {
+          $group: {
+            _id: null,
+            totalBookings: { $sum: 1 },
+            completedEvents: { $sum: { $cond: [{ $eq: ['$status', 'Completed'] }, 1, 0] } },
+            awaitingPaymentCount: {
+              $sum: {
+                $cond: [
+                  { $and: [{ $eq: ['$status', 'Completed'] }, { $in: ['$paymentStatus', AWAITING_PAYMENT_STATUSES] }] },
+                  1,
+                  0,
+                ],
+              },
+            },
+          },
+        },
+      ])
+      .toArray(),
+    transactionsCol
+      .aggregate([
+        { $match: { customerId: id, status: 'Paid' } },
+        { $group: { _id: null, totalAmountPaid: { $sum: '$amount' }, successfulTransactions: { $sum: 1 } } },
+      ])
+      .toArray(),
+    bookingsCol.find({ customerId: id }).sort({ createdAt: -1 }).limit(10).toArray(),
+    wishlistsCol.countDocuments({ userId: id }),
+    managers.findOne({ userId: id }),
+  ]);
+
+  const bookingStats = bookingStatsRows[0] || {};
+  const revenue = revenueRows[0] || {};
+  return ok(res, {
+    user: serializeUser(userDoc),
+    managerProfile: managerProfile ? serializeManagerProfile(managerProfile) : null,
+    stats: {
+      totalBookings: bookingStats.totalBookings || 0,
+      completedEvents: bookingStats.completedEvents || 0,
+      awaitingPaymentCount: bookingStats.awaitingPaymentCount || 0,
+      totalAmountPaid: roundMoney(revenue.totalAmountPaid || 0),
+      successfulTransactions: revenue.successfulTransactions || 0,
+      wishlistCount,
+    },
+    recentBookings: recentBookings.map((booking) => serializeBooking(booking)),
+  });
+});
+
+app.patch('/api/admin/customers/:id/role', formLimiter, requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const { id } = parse(z.object({ id: z.string().trim().min(1).max(128) }), req.params);
+  const body = parse(roleChangeSchema, req.body);
+
+  const target = await users.findOne({ _id: id });
+  if (!target) throw new ApiError(404, 'User not found.');
+  const oldRole = ALL_ROLES.includes(target.role) ? target.role : ROLES.CUSTOMER;
+
+  if (id === req.user.id) throw new ApiError(400, 'You cannot change your own role.');
+  if (oldRole === body.role) throw new ApiError(400, `This user already has the ${oldRole} role.`);
+
+  if (oldRole === ROLES.ADMIN) {
+    const adminCount = await users.countDocuments({ role: ROLES.ADMIN });
+    if (adminCount <= 1) throw new ApiError(400, 'The role of the last remaining admin cannot be changed.');
+  }
+
+  if (oldRole === ROLES.MANAGER && body.role !== ROLES.MANAGER) {
+    const unresolvedBookings = await bookingsCol.countDocuments({
+      managerId: id,
+      status: { $in: ACTIVE_BOOKING_STATUSES },
+    });
+    if (unresolvedBookings > 0) {
+      throw new ApiError(
+        409,
+        `This manager still has ${unresolvedBookings} unresolved booking(s) (Pending, Confirmed, Preparation or In Progress). Resolve or complete them before changing the role.`,
+      );
+    }
+  }
+
+  const now = new Date();
+  await users.updateOne({ _id: id }, { $set: { role: body.role, updatedAt: now } });
+
+  let managerProfile = null;
+  if (body.role === ROLES.MANAGER) {
+    managerProfile = await ensureManagerProfile({
+      id,
+      name: target.name,
+      phone: target.phone || '',
+      address: target.address || '',
+      image: target.image || '',
+    });
+  }
+
+  if (oldRole === ROLES.MANAGER && body.role !== ROLES.MANAGER) {
+    await managers.updateOne({ userId: id }, { $set: { status: 'inactive', updatedAt: now } });
+    // Hide their catalogue immediately but keep the records for history if re-promoted later.
+    await packagesCol.updateMany(
+      { managerId: id, isDeleted: { $ne: true } },
+      { $set: { isPublished: false, isFeatured: false, updatedAt: now } },
+    );
+    await sessions.deleteMany({ userId: id });
+  }
+
+  await notify({
+    userId: id,
+    type: 'role_changed',
+    title: 'Your CaterPro role was updated',
+    message: `An administrator changed your account role to ${body.role}.`,
+    link: body.role === ROLES.ADMIN ? '/dashboard/admin' : body.role === ROLES.MANAGER ? '/dashboard/manager' : '/dashboard/customer',
+  });
+
+  const updatedUser = await users.findOne({ _id: id });
+  return ok(res, {
+    user: serializeUser(updatedUser),
+    managerProfile: managerProfile ? serializeManagerProfile(managerProfile) : null,
+    previousRole: oldRole,
+    newRole: body.role,
+  });
+});
+
+/* ------------------------ Admin: Manage Packages -------------------------- */
+
+app.get('/api/admin/packages', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const q = parse(adminPackageQuerySchema, req.query);
+  const filter = {};
+  if (q.includeDeleted !== 'true') filter.isDeleted = { $ne: true };
+  if (q.search) filter.name = { $regex: escapeRegex(q.search), $options: 'i' };
+  if (q.managerId) filter.managerId = q.managerId;
+  if (q.isPublished !== undefined) filter.isPublished = q.isPublished === 'true';
+  if (q.category) {
+    const categoryFilter = await resolveCategoryFilter(q.category);
+    if (!categoryFilter) return ok(res, [], 200, { pagination: paginationMeta(0, q.page, q.limit) });
+    filter.categoryId = categoryFilter;
+  }
+
+  const skip = (q.page - 1) * q.limit;
+  const [docs, total] = await Promise.all([
+    packagesCol.find(filter).sort(sortToMongo(q.sort)).skip(skip).limit(q.limit).toArray(),
+    packagesCol.countDocuments(filter),
+  ]);
+  const data = await decoratePackageDocs(docs, { managerMode: 'admin' });
+  return ok(res, data, 200, { pagination: paginationMeta(total, q.page, q.limit) });
+});
+
+app.get('/api/admin/packages/:id', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const doc = await packagesCol.findOne({ _id: new ObjectId(id) });
+  if (!doc) throw new ApiError(404, 'Catering package not found.');
+  const data = await getOneDecoratedPackage(doc, { managerMode: 'admin' });
+  const [bookingStatsRows] = await Promise.all([
+    bookingsCol
+      .aggregate([
+        { $match: { packageId: doc._id } },
+        {
+          $group: {
+            _id: null,
+            totalBookings: { $sum: 1 },
+            completedEvents: { $sum: { $cond: [{ $eq: ['$status', 'Completed'] }, 1, 0] } },
+            paidRevenue: { $sum: { $cond: [{ $eq: ['$paymentStatus', 'Paid'] }, '$totalAmount', 0] } },
+          },
+        },
+      ])
+      .toArray(),
+  ]);
+  const stats = bookingStatsRows[0] || { totalBookings: 0, completedEvents: 0, paidRevenue: 0 };
+  data.stats = {
+    totalBookings: stats.totalBookings || 0,
+    completedEvents: stats.completedEvents || 0,
+    paidRevenue: roundMoney(stats.paidRevenue || 0),
+  };
+  return ok(res, data);
+});
+
+app.patch('/api/admin/packages/:id', formLimiter, requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const body = parse(packageUpdateSchema, req.body);
+  if (!Object.keys(body).length) throw new ApiError(400, 'No package fields were provided to update.');
+
+  const existing = await packagesCol.findOne({ _id: new ObjectId(id) });
+  if (!existing) throw new ApiError(404, 'Catering package not found.');
+
+  const update = { updatedAt: new Date() };
+  for (const key of ['name', 'description', 'additionalInfo', 'minGuests', 'isPublished', 'isFeatured']) {
+    if (body[key] !== undefined) update[key] = body[key];
+  }
+  if (body.pricePerPerson !== undefined) update.pricePerPerson = roundMoney(body.pricePerPerson);
+  if (body.categoryId !== undefined) update.categoryId = (await getExistingCategoryOrThrow(body.categoryId))._id;
+
+  if (body.image !== undefined || body.images !== undefined) {
+    const existingImages = Array.isArray(existing.images) && existing.images.length
+      ? existing.images
+      : [existing.image].filter(Boolean);
+    let primaryImage = body.image !== undefined ? body.image : existing.image;
+    if (body.image === undefined && body.images !== undefined) {
+      if (body.images.length && !body.images.includes(primaryImage)) primaryImage = body.images[0];
+    }
+    const gallerySource = body.images !== undefined ? body.images : existingImages;
+    update.image = primaryImage;
+    update.images = [...new Set([primaryImage, ...gallerySource].filter(Boolean))].slice(0, 6);
+  }
+
+  if (body.menuItems !== undefined) {
+    update.menuItems = body.menuItems.map((item) => ({
+      _id: new ObjectId(),
+      name: item.name,
+      description: item.description,
+      category: item.category,
+      image: item.image || '',
+    }));
+  }
+
+  const updated = await packagesCol.findOneAndUpdate(
+    { _id: existing._id },
+    { $set: update },
+    { returnDocument: 'after' },
+  );
+  return ok(res, await getOneDecoratedPackage(updated, { managerMode: 'admin' }));
+});
+
+app.patch('/api/admin/packages/:id/visibility', formLimiter, requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const body = parse(packageVisibilitySchema, req.body);
+  const updated = await packagesCol.findOneAndUpdate(
+    { _id: new ObjectId(id), isDeleted: { $ne: true } },
+    { $set: { isPublished: body.isPublished, updatedAt: new Date() } },
+    { returnDocument: 'after' },
+  );
+  if (!updated) throw new ApiError(404, 'Catering package not found.');
+  return ok(res, await getOneDecoratedPackage(updated, { managerMode: 'admin' }));
+});
+
+app.delete('/api/admin/packages/:id', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const now = new Date();
+  const updated = await packagesCol.findOneAndUpdate(
+    { _id: new ObjectId(id), isDeleted: { $ne: true } },
+    { $set: { isDeleted: true, isPublished: false, isFeatured: false, deletedAt: now, updatedAt: now } },
+    { returnDocument: 'after' },
+  );
+  if (!updated) throw new ApiError(404, 'Catering package not found.');
+  return ok(res, {
+    id: safeId(updated._id),
+    deleted: true,
+    message: 'Package removed from the platform. Existing bookings retain their saved snapshot.',
+  });
+});
+
+/* ----------------------- Admin: Manage Categories ------------------------- */
+
+app.get('/api/admin/categories', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const q = parse(adminCategoryQuerySchema, req.query);
+  const filter = q.search ? { name: { $regex: escapeRegex(q.search), $options: 'i' } } : {};
+  const skip = (q.page - 1) * q.limit;
+  const [docs, total, countRows] = await Promise.all([
+    categories.find(filter).sort({ order: 1, name: 1 }).skip(skip).limit(q.limit).toArray(),
+    categories.countDocuments(filter),
+    packagesCol.aggregate([{ $group: { _id: '$categoryId', packageCount: { $sum: 1 } } }]).toArray(),
+  ]);
+  const countMap = new Map(countRows.map((row) => [safeId(row._id), row.packageCount]));
+  return ok(
+    res,
+    docs.map((category) => serializeCategory(category, countMap.get(safeId(category._id)) || 0)),
+    200,
+    { pagination: paginationMeta(total, q.page, q.limit) },
+  );
+});
+
+app.post('/api/admin/categories', formLimiter, requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const body = parse(categoryCreateSchema, req.body);
+  const slug = slugify(body.name) || `category-${crypto.randomBytes(4).toString('hex')}`;
+  const duplicate = await categories.findOne({ $or: [{ slug }, { name: { $regex: `^${escapeRegex(body.name)}$`, $options: 'i' } }] });
+  if (duplicate) throw new ApiError(409, 'A category with a similar name already exists.');
+
+  const now = new Date();
+  const doc = {
+    name: body.name,
+    slug,
+    description: body.description,
+    image: body.image || '',
+    icon: body.icon || '',
+    isActive: body.isActive,
+    order: body.order,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const result = await categories.insertOne(doc);
+  return ok(res, serializeCategory({ ...doc, _id: result.insertedId }, 0), 201);
+});
+
+app.patch('/api/admin/categories/:id', formLimiter, requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const body = parse(categoryUpdateSchema, req.body);
+  const update = {};
+  for (const key of ['name', 'description', 'icon', 'isActive', 'order']) {
+    if (body[key] !== undefined) update[key] = body[key];
+  }
+  if (body.image !== undefined) update.image = body.image;
+  if (!Object.keys(update).length) throw new ApiError(400, 'No category fields were provided to update.');
+
+  if (body.name !== undefined) {
+    const clash = await categories.findOne({
+      _id: { $ne: new ObjectId(id) },
+      name: { $regex: `^${escapeRegex(body.name)}$`, $options: 'i' },
+    });
+    if (clash) throw new ApiError(409, 'A category with a similar name already exists.');
+  }
+
+  update.updatedAt = new Date();
+  const updated = await categories.findOneAndUpdate(
+    { _id: new ObjectId(id) },
+    { $set: update },
+    { returnDocument: 'after' },
+  );
+  if (!updated) throw new ApiError(404, 'Category not found.');
+  const packageCount = await packagesCol.countDocuments({ categoryId: updated._id });
+  return ok(res, serializeCategory(updated, packageCount));
+});
+
+app.delete('/api/admin/categories/:id', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const categoryId = new ObjectId(id);
+  const category = await categories.findOne({ _id: categoryId });
+  if (!category) throw new ApiError(404, 'Category not found.');
+
+  const packageCount = await packagesCol.countDocuments({ categoryId });
+  if (packageCount > 0) {
+    throw new ApiError(
+      409,
+      `This category is used by ${packageCount} package(s). Reassign or delete those packages, or deactivate the category instead.`,
+    );
+  }
+  await categories.deleteOne({ _id: categoryId });
+  return ok(res, { id, deleted: true });
+});
+
+/* ------------------------ Admin: Manage Bookings -------------------------- */
+
+app.get('/api/admin/bookings', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const q = parse(adminBookingQuerySchema, req.query);
+  const filter = bookingFilterFromQuery(q, {});
+  if (q.managerId) filter.managerId = q.managerId;
+  const eventDateRange = parseDateRange(q.eventDateFrom, q.eventDateTo);
+  if (eventDateRange) filter.eventDate = eventDateRange;
+
+  const skip = (q.page - 1) * q.limit;
+  const [docs, total] = await Promise.all([
+    bookingsCol.find(filter).sort(bookingSortToMongo(q.sort)).skip(skip).limit(q.limit).toArray(),
+    bookingsCol.countDocuments(filter),
+  ]);
+
+  return ok(res, docs.map((booking) => serializeBooking(booking)), 200, {
+    pagination: paginationMeta(total, q.page, q.limit),
+  });
+});
+
+app.get('/api/admin/bookings/:id', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const booking = await bookingsCol.findOne({ _id: new ObjectId(id) });
+  if (!booking) throw new ApiError(404, 'Booking not found.');
+
+  const [transactionDocs, reportDocs] = await Promise.all([
+    transactionsCol.find({ bookingId: booking._id }).sort({ createdAt: -1 }).toArray(),
+    reportsCol.find({ bookingId: booking._id }).sort({ createdAt: -1 }).toArray(),
+  ]);
+
+  return ok(
+    res,
+    serializeBooking(booking, {
+      transactions: transactionDocs.map(serializeTransaction),
+      reports: reportDocs.map((report) => ({
+        id: safeId(report._id),
+        reportedBy: report.reportedBy,
+        reporterName: report.reporterName || '',
+        reporterRole: report.reporterRole || '',
+        reason: report.reason,
+        details: report.details,
+        status: report.status,
+        adminNote: report.adminNote || '',
+        resolvedBy: report.resolvedBy || '',
+        resolvedAt: report.resolvedAt || null,
+        createdAt: report.createdAt || null,
+      })),
+      canAdminCancel: booking.paymentStatus !== 'Paid' && ACTIVE_BOOKING_STATUSES.includes(booking.status),
+    }),
+  );
+});
+
+app.patch('/api/admin/bookings/:id/cancel', formLimiter, requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const body = parse(cancelBookingSchema, req.body);
+  const bookingId = new ObjectId(id);
+  const booking = await bookingsCol.findOne({ _id: bookingId });
+  if (!booking) throw new ApiError(404, 'Booking not found.');
+  if (booking.paymentStatus === 'Paid') throw new ApiError(409, 'A paid booking cannot be cancelled by an admin.');
+  if (!ACTIVE_BOOKING_STATUSES.includes(booking.status)) {
+    throw new ApiError(409, `Only active bookings can be cancelled. This booking is ${booking.status}.`);
+  }
+
+  const now = new Date();
+  const setFields = {
+    status: 'Cancelled',
+    cancelledBy: 'admin',
+    cancellationReason: body.reason,
+    cancelledAt: now,
+    updatedAt: now,
+  };
+  if (booking.paymentStatus === 'Pending') setFields.paymentStatus = 'Failed';
+
+  const updated = await bookingsCol.findOneAndUpdate(
+    { _id: bookingId, status: booking.status, paymentStatus: { $ne: 'Paid' } },
+    {
+      $set: setFields,
+      $push: {
+        statusHistory: {
+          status: 'Cancelled',
+          changedBy: 'admin',
+          changedById: req.user.id,
+          changedAt: now,
+          note: `Cancelled by admin: ${body.reason}`,
+        },
+      },
+    },
+    { returnDocument: 'after' },
+  );
+  if (!updated) throw new ApiError(409, 'The booking changed while cancelling. Please refresh and try again.');
+
+  await transactionsCol.updateMany(
+    { bookingId, status: 'Pending' },
+    {
+      $set: { status: 'Cancelled', failureReason: 'Booking cancelled by admin', failedAt: now, updatedAt: now },
+      $unset: { activeKey: '' },
+    },
+  );
+
+  await Promise.allSettled([
+    notify({
+      userId: updated.customerId,
+      type: 'booking_cancelled',
+      title: 'Booking cancelled by admin',
+      message: `Booking ${updated.bookingCode} was cancelled by a platform admin. Reason: ${body.reason}`,
+      link: `/dashboard/customer/bookings/${bookingId}`,
+    }),
+    notify({
+      userId: updated.managerId,
+      type: 'booking_cancelled',
+      title: 'Booking cancelled by admin',
+      message: `Booking ${updated.bookingCode} was cancelled by a platform admin. Reason: ${body.reason}`,
+      link: `/dashboard/manager/bookings/${bookingId}`,
+    }),
+  ]);
+
+  return ok(res, serializeBooking(updated));
+});
+
+/* ----------------------- Admin: Manage Transactions ----------------------- */
+
+app.get('/api/admin/transactions', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const q = parse(adminTransactionQuerySchema, req.query);
+  const base = {};
+  if (q.managerId) base.managerId = q.managerId;
+  if (q.customerId) base.customerId = q.customerId;
+  const createdRange = parseDateRange(q.from, q.to);
+  if (createdRange) base.createdAt = createdRange;
+
+  const filter = transactionFilterFromQuery(q, base);
+  const skip = (q.page - 1) * q.limit;
+  const [docs, total, summary, allTime] = await Promise.all([
+    transactionsCol.find(filter).sort(transactionSortToMongo(q.sort)).skip(skip).limit(q.limit).toArray(),
+    transactionsCol.countDocuments(filter),
+    summarizeTransactions(filter),
+    summarizeTransactions({}),
+  ]);
+
+  return ok(res, docs.map(serializeTransaction), 200, {
+    pagination: paginationMeta(total, q.page, q.limit),
+    summary,
+    platformSummary: allTime,
+  });
+});
+
+app.get('/api/admin/transactions/:transactionId', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const { transactionId } = parse(z.object({ transactionId: z.string().trim().min(3).max(100) }), req.params);
+  let transaction = await transactionsCol.findOne({ transactionId });
+  if (!transaction && /^[a-f\d]{24}$/i.test(transactionId)) {
+    transaction = await transactionsCol.findOne({ _id: new ObjectId(transactionId) });
+  }
+  if (!transaction) throw new ApiError(404, 'Transaction not found.');
+
+  const [customerDoc, managerDoc, booking] = await Promise.all([
+    users.findOne({ _id: transaction.customerId }),
+    users.findOne({ _id: transaction.managerId }),
+    bookingsCol.findOne({ _id: transaction.bookingId }),
+  ]);
+
+  return ok(res, {
+    transaction: serializeTransaction(transaction),
+    customer: customerDoc ? serializeUser(customerDoc) : null,
+    manager: managerDoc ? serializeUser(managerDoc) : null,
+    booking: booking
+      ? {
+          id: safeId(booking._id),
+          bookingCode: booking.bookingCode,
+          status: booking.status,
+          paymentStatus: booking.paymentStatus,
+          packageName: booking.packageSnapshot?.packageName || '',
+          eventDate: booking.eventDate,
+          guestCount: booking.guestCount,
+          totalAmount: booking.totalAmount,
+        }
+      : null,
+  });
+});
+
+app.post('/api/admin/transactions/:transactionId/refund', formLimiter, requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const { transactionId } = parse(z.object({ transactionId: z.string().trim().min(3).max(100) }), req.params);
+  const body = parse(refundSchema, req.body);
+
+  const now = new Date();
+  const transaction = await transactionsCol.findOneAndUpdate(
+    { transactionId, status: 'Paid' },
+    {
+      $set: {
+        status: 'Refunded',
+        refundReason: body.reason,
+        refundReference: body.gatewayReference || '',
+        refundedBy: req.user.id,
+        refundedAt: now,
+        updatedAt: now,
+      },
+      $unset: { activeKey: '' },
+    },
+    { returnDocument: 'after' },
+  );
+  if (!transaction) {
+    const exists = await transactionsCol.findOne({ transactionId });
+    if (!exists) throw new ApiError(404, 'Transaction not found.');
+    throw new ApiError(409, `Only Paid transactions can be marked as refunded. This transaction is ${exists.status}.`);
+  }
+
+  await bookingsCol.updateOne(
+    { _id: transaction.bookingId, paymentStatus: 'Paid' },
+    { $set: { paymentStatus: 'Refunded', refundedAt: now, updatedAt: now } },
+  );
+
+  await Promise.allSettled([
+    notify({
+      userId: transaction.customerId,
+      type: 'payment_refunded',
+      title: 'Payment refunded',
+      message: `Payment ${transaction.transactionId} of BDT ${Number(transaction.amount).toLocaleString('en-US')} for booking ${transaction.bookingCode} has been recorded as refunded.`,
+      link: `/dashboard/customer/bookings/${safeId(transaction.bookingId)}`,
+    }),
+    notify({
+      userId: transaction.managerId,
+      type: 'payment_refunded',
+      title: 'Transaction refunded by admin',
+      message: `Transaction ${transaction.transactionId} for booking ${transaction.bookingCode} was marked refunded. Reason: ${body.reason}`,
+      link: '/dashboard/manager/payments',
+    }),
+  ]);
+
+  return ok(res, serializeTransaction(transaction));
+});
+
+/* -------------------- Admin: Partner Applications ------------------------- */
+
+app.get('/api/admin/manager-applications', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const q = parse(
+    z.object({
+      status: z.preprocess(emptyToUndefined, z.enum(['Pending', 'Approved', 'Rejected', 'all']).default('all')),
+      page: pageSchema,
+      limit: limitSchema(10, 50),
+    }),
+    req.query,
+  );
+  const filter = q.status === 'all' ? {} : { status: q.status };
+  const skip = (q.page - 1) * q.limit;
+  const [docs, total] = await Promise.all([
+    applicationsCol.find(filter).sort({ createdAt: -1 }).skip(skip).limit(q.limit).toArray(),
+    applicationsCol.countDocuments(filter),
+  ]);
+
+  const applicantIds = [...new Set(docs.map((doc) => doc.applicantId))];
+  const userDocs = applicantIds.length ? await users.find({ _id: { $in: applicantIds } }).toArray() : [];
+  const userMap = new Map(userDocs.map((user) => [safeId(user._id), user]));
+
+  const data = docs.map((doc) => {
+    const applicant = userMap.get(doc.applicantId);
+    return {
+      ...serializeApplication(doc),
+      applicant: applicant ? serializeUser(applicant) : null,
+    };
+  });
+  return ok(res, data, 200, { pagination: paginationMeta(total, q.page, q.limit) });
+});
+
+app.patch('/api/admin/manager-applications/:id/approve', formLimiter, requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const body = parse(z.object({ adminNote: z.string().trim().max(500).optional().default('') }), req.body);
+  const applicationId = new ObjectId(id);
+  const application = await applicationsCol.findOne({ _id: applicationId });
+  if (!application) throw new ApiError(404, 'Partner application not found.');
+  if (application.status !== 'Pending') throw new ApiError(409, `This application has already been ${application.status.toLowerCase()}.`);
+
+  const applicant = await users.findOne({ _id: application.applicantId });
+  if (!applicant) throw new ApiError(404, 'Applicant account not found.');
+  if ((applicant.role || ROLES.CUSTOMER) !== ROLES.CUSTOMER) {
+    throw new ApiError(409, 'Only a customer account can be approved as a catering manager through an application.');
+  }
+
+  const now = new Date();
+  const claimed = await applicationsCol.findOneAndUpdate(
+    { _id: applicationId, status: 'Pending' },
+    {
+      $set: {
+        status: 'Approved',
+        adminNote: body.adminNote || '',
+        reviewedBy: req.user.id,
+        reviewedAt: now,
+        updatedAt: now,
+      },
+    },
+    { returnDocument: 'after' },
+  );
+  if (!claimed) throw new ApiError(409, 'This application has already been reviewed.');
+
+  let profile;
+  try {
+    await users.updateOne({ _id: applicant._id }, { $set: { role: ROLES.MANAGER, updatedAt: now } });
+    profile = await ensureManagerProfile(
+      {
+        id: safeId(applicant._id),
+        name: applicant.name,
+        phone: applicant.phone || '',
+        address: applicant.address || '',
+        image: applicant.image || '',
+      },
+      {
+        businessName: application.businessName,
+        description: application.description || '',
+        contactNumber: application.contactNumber || '',
+        address: application.address || '',
+        businessImage: application.businessImage || '',
+      },
+    );
+  } catch (error) {
+    // Roll back the claim if the account could not be promoted.
+    await applicationsCol.updateOne(
+      { _id: applicationId, status: 'Approved' },
+      { $set: { status: 'Pending', reviewedBy: '', reviewedAt: null, updatedAt: new Date() } },
+    );
+    throw error;
+  }
+
+  await notify({
+    userId: safeId(applicant._id),
+    type: 'partner_application_approved',
+    title: 'Your catering partner application is approved',
+    message: `Congratulations! "${application.businessName}" is now an authorized catering partner on CaterPro. You can access your manager dashboard and publish packages.`,
+    link: '/dashboard/manager',
+  });
+  queueEmail({
+    to: applicant.email,
+    subject: 'Your CaterPro catering partner application is approved',
+    text: `Congratulations ${applicant.name}! "${application.businessName}" is now an authorized catering partner on CaterPro. Sign in to access your manager dashboard.`,
+    html: emailLayout(
+      'Partner application approved',
+      [
+        `Hello ${applicant.name},`,
+        `Congratulations! "${application.businessName}" is now an authorized catering partner on CaterPro.`,
+        body.adminNote ? `Note from the admin: ${body.adminNote}` : 'You can now sign in to your manager dashboard and start publishing catering packages.',
+      ],
+      '/dashboard/manager',
+    ),
+  });
+
+  return ok(res, {
+    application: serializeApplication(claimed),
+    managerProfile: serializeManagerProfile(profile),
+  });
+});
+
+app.patch('/api/admin/manager-applications/:id/reject', formLimiter, requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const body = parse(z.object({ adminNote: z.string().trim().max(500).optional().default('') }), req.body);
+  const applicationId = new ObjectId(id);
+  const now = new Date();
+  const updated = await applicationsCol.findOneAndUpdate(
+    { _id: applicationId, status: 'Pending' },
+    {
+      $set: {
+        status: 'Rejected',
+        adminNote: body.adminNote || '',
+        reviewedBy: req.user.id,
+        reviewedAt: now,
+        updatedAt: now,
+      },
+    },
+    { returnDocument: 'after' },
+  );
+  if (!updated) {
+    const exists = await applicationsCol.findOne({ _id: applicationId });
+    if (!exists) throw new ApiError(404, 'Partner application not found.');
+    throw new ApiError(409, `This application has already been ${exists.status.toLowerCase()}.`);
+  }
+
+  await notify({
+    userId: updated.applicantId,
+    type: 'partner_application_rejected',
+    title: 'Your catering partner application was not approved',
+    message: body.adminNote
+      ? `Your partner application for "${updated.businessName}" was not approved. Note: ${body.adminNote}`
+      : `Your partner application for "${updated.businessName}" was not approved at this time.`,
+    link: '/dashboard/customer',
+  });
+  queueEmail({
+    to: updated.applicantEmail,
+    subject: 'Update on your CaterPro partner application',
+    text: `Your application for "${updated.businessName}" was not approved at this time.${body.adminNote ? ` Note: ${body.adminNote}` : ''}`,
+    html: emailLayout(
+      'Partner application update',
+      [
+        `Hello ${updated.applicantName || 'there'},`,
+        `Your catering partner application for "${updated.businessName}" was not approved at this time.`,
+        body.adminNote ? `Note from the admin: ${body.adminNote}` : 'You may update your business details and apply again later.',
+      ],
+      '/dashboard/customer',
+    ),
+  });
+
+  return ok(res, serializeApplication(updated));
+});
+
+/* ----------------------- Admin: Reported Booking Issues ------------------- */
+
+app.get('/api/admin/reports', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const q = parse(
+    z.object({
+      status: z.preprocess(emptyToUndefined, z.enum(['Open', 'Resolved', 'Dismissed', 'all']).default('all')),
+      page: pageSchema,
+      limit: limitSchema(10, 50),
+    }),
+    req.query,
+  );
+  const filter = q.status === 'all' ? {} : { status: q.status };
+  const skip = (q.page - 1) * q.limit;
+  const [docs, total, statusRows] = await Promise.all([
+    reportsCol.find(filter).sort({ createdAt: -1 }).skip(skip).limit(q.limit).toArray(),
+    reportsCol.countDocuments(filter),
+    reportsCol.aggregate([{ $group: { _id: '$status', count: { $sum: 1 } } }]).toArray(),
+  ]);
+
+  const bookingIds = docs.map((doc) => doc.bookingId).filter(Boolean);
+  const bookingDocs = bookingIds.length ? await bookingsCol.find({ _id: { $in: bookingIds } }).toArray() : [];
+  const bookingMap = new Map(bookingDocs.map((booking) => [safeId(booking._id), booking]));
+
+  const data = docs.map((doc) => {
+    const booking = bookingMap.get(safeId(doc.bookingId));
+    return {
+      id: safeId(doc._id),
+      bookingId: safeId(doc.bookingId),
+      bookingCode: doc.bookingCode || booking?.bookingCode || '',
+      booking: booking
+        ? {
+            id: safeId(booking._id),
+            status: booking.status,
+            paymentStatus: booking.paymentStatus,
+            customerName: booking.customerName,
+            managerBusinessName: booking.managerBusinessName,
+            totalAmount: booking.totalAmount,
+          }
+        : null,
+      reportedBy: doc.reportedBy,
+      reporterName: doc.reporterName || '',
+      reporterRole: doc.reporterRole || '',
+      reason: doc.reason,
+      details: doc.details,
+      status: doc.status,
+      adminNote: doc.adminNote || '',
+      resolvedBy: doc.resolvedBy || '',
+      resolvedAt: doc.resolvedAt || null,
+      createdAt: doc.createdAt || null,
+    };
+  });
+
+  const statusCounts = { Open: 0, Resolved: 0, Dismissed: 0 };
+  for (const row of statusRows) if (row._id in statusCounts) statusCounts[row._id] = row.count;
+
+  return ok(res, data, 200, { pagination: paginationMeta(total, q.page, q.limit), statusCounts });
+});
+
+app.patch('/api/admin/reports/:id', formLimiter, requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const body = parse(reportUpdateSchema, req.body);
+  const now = new Date();
+  const updated = await reportsCol.findOneAndUpdate(
+    { _id: new ObjectId(id) },
+    {
+      $set: {
+        status: body.status,
+        adminNote: body.adminNote,
+        resolvedBy: req.user.id,
+        resolvedAt: now,
+        updatedAt: now,
+      },
+    },
+    { returnDocument: 'after' },
+  );
+  if (!updated) throw new ApiError(404, 'Report not found.');
+
+  await notify({
+    userId: updated.reportedBy,
+    type: 'report_reviewed',
+    title: `Issue report ${body.status.toLowerCase()}`,
+    message: `Your report on booking ${updated.bookingCode || ''} was marked ${body.status}. Admin note: ${body.adminNote}`,
+    link: updated.reporterRole === ROLES.MANAGER ? '/dashboard/manager/bookings' : `/dashboard/customer/bookings/${safeId(updated.bookingId)}`,
+  });
+
+  return ok(res, {
+    id: safeId(updated._id),
+    bookingId: safeId(updated.bookingId),
+    status: updated.status,
+    adminNote: updated.adminNote,
+    resolvedBy: updated.resolvedBy,
+    resolvedAt: updated.resolvedAt,
+  });
+});
+
+/* ============================================================================
