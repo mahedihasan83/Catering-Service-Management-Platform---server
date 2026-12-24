@@ -2536,3 +2536,308 @@ app.get('/api/bookings/:id/quotation', requireAuth, async (req, res) => {
 });
 
 /* ============================================================================
+ * 15. CUSTOMER DASHBOARD APIs
+ * ========================================================================== */
+
+app.get('/api/customer/overview', requireAuth, requireRole(ROLES.CUSTOMER), async (req, res) => {
+  const customerId = req.user.id;
+  const monthKeys = lastNMonthKeys(12);
+  const monthStart = startOfMonthsAgo(12);
+
+  const [[bookingFacets], [paymentFacets], recentBookings, nextEvents, monthlySpendRows] = await Promise.all([
+    bookingsCol
+      .aggregate([
+        { $match: { customerId } },
+        {
+          $facet: {
+            totals: [
+              {
+                $group: {
+                  _id: null,
+                  totalBookings: { $sum: 1 },
+                  pendingRequests: { $sum: { $cond: [{ $eq: ['$status', 'Pending'] }, 1, 0] } },
+                  confirmedBookings: { $sum: { $cond: [{ $in: ['$status', CONFIRMED_LIKE_STATUSES] }, 1, 0] } },
+                  completedEvents: { $sum: { $cond: [{ $eq: ['$status', 'Completed'] }, 1, 0] } },
+                  awaitingPaymentCount: {
+                    $sum: {
+                      $cond: [
+                        { $and: [{ $eq: ['$status', 'Completed'] }, { $in: ['$paymentStatus', AWAITING_PAYMENT_STATUSES] }] },
+                        1,
+                        0,
+                      ],
+                    },
+                  },
+                  awaitingPaymentAmount: {
+                    $sum: {
+                      $cond: [
+                        { $and: [{ $eq: ['$status', 'Completed'] }, { $in: ['$paymentStatus', AWAITING_PAYMENT_STATUSES] }] },
+                        '$totalAmount',
+                        0,
+                      ],
+                    },
+                  },
+                },
+              },
+            ],
+            byStatus: [{ $group: { _id: '$status', count: { $sum: 1 } } }],
+            byPaymentStatus: [{ $group: { _id: '$paymentStatus', count: { $sum: 1 } } }],
+          },
+        },
+      ])
+      .toArray(),
+    transactionsCol
+      .aggregate([
+        { $match: { customerId } },
+        {
+          $facet: {
+            paid: [
+              { $match: { status: 'Paid' } },
+              { $group: { _id: null, totalAmountPaid: { $sum: '$amount' }, successfulTransactions: { $sum: 1 } } },
+            ],
+            byStatus: [{ $group: { _id: '$status', count: { $sum: 1 }, amount: { $sum: '$amount' } } }],
+          },
+        },
+      ])
+      .toArray(),
+    bookingsCol.find({ customerId }).sort({ createdAt: -1 }).limit(5).toArray(),
+    bookingsCol
+      .find({
+        customerId,
+        status: { $in: ['Confirmed', 'Preparation', 'In Progress'] },
+        eventDate: { $gte: new Date() },
+      })
+      .sort({ eventDate: 1 })
+      .limit(1)
+      .toArray(),
+    transactionsCol
+      .aggregate([
+        { $match: { customerId, status: 'Paid', paidAt: { $gte: monthStart } } },
+        {
+          $group: {
+            _id: { $dateToString: { format: '%Y-%m', date: '$paidAt', timezone: 'UTC' } },
+            amount: { $sum: '$amount' },
+            transactions: { $sum: 1 },
+          },
+        },
+      ])
+      .toArray(),
+  ]);
+
+  const totals = bookingFacets?.totals?.[0] || {
+    totalBookings: 0,
+    pendingRequests: 0,
+    confirmedBookings: 0,
+    completedEvents: 0,
+    awaitingPaymentCount: 0,
+    awaitingPaymentAmount: 0,
+  };
+
+  const bookingPaymentByStatus = Object.fromEntries(PAYMENT_STATUSES.map((status) => [status, 0]));
+  for (const row of bookingFacets?.byPaymentStatus || []) {
+    if (row._id in bookingPaymentByStatus) bookingPaymentByStatus[row._id] = row.count;
+  }
+  const transactionByStatus = Object.fromEntries(TRANSACTION_STATUSES.map((status) => [status, { count: 0, amount: 0 }]));
+  for (const row of paymentFacets?.byStatus || []) {
+    if (transactionByStatus[row._id]) {
+      transactionByStatus[row._id] = { count: row.count, amount: roundMoney(row.amount) };
+    }
+  }
+  const paidTotals = paymentFacets?.paid?.[0] || { totalAmountPaid: 0, successfulTransactions: 0 };
+
+  return ok(res, {
+    stats: {
+      totalBookings: totals.totalBookings,
+      pendingRequests: totals.pendingRequests,
+      confirmedBookings: totals.confirmedBookings,
+      completedEvents: totals.completedEvents,
+      awaitingPaymentCount: totals.awaitingPaymentCount,
+      awaitingPaymentAmount: roundMoney(totals.awaitingPaymentAmount),
+      totalAmountPaid: roundMoney(paidTotals.totalAmountPaid || 0),
+      successfulTransactions: paidTotals.successfulTransactions || 0,
+    },
+    bookingStatusDistribution: (bookingFacets?.byStatus || []).map((row) => ({ status: row._id, count: row.count })),
+    paymentStatusDistribution: PAYMENT_STATUSES.map((status) => ({
+      paymentStatus: status,
+      count: bookingPaymentByStatus[status],
+    })),
+    transactionStatusDistribution: TRANSACTION_STATUSES.map((status) => ({
+      status,
+      count: transactionByStatus[status].count,
+      amount: transactionByStatus[status].amount,
+    })),
+    monthlySpending: fillMonthlySeries(monthKeys, monthlySpendRows, (month, row) => ({
+      month,
+      amount: roundMoney(row.amount || 0),
+      transactions: row.transactions || 0,
+    })),
+    recentBookings: recentBookings.map((booking) => serializeBooking(booking)),
+    nextEvent: nextEvents[0] ? serializeBooking(nextEvents[0]) : null,
+  });
+});
+
+app.get('/api/customer/bookings', requireAuth, requireRole(ROLES.CUSTOMER), async (req, res) => {
+  const q = parse(customerBookingListQuerySchema, req.query);
+  const filter = bookingFilterFromQuery(q, { customerId: req.user.id });
+  const skip = (q.page - 1) * q.limit;
+  const [docs, total] = await Promise.all([
+    bookingsCol.find(filter).sort(bookingSortToMongo(q.sort)).skip(skip).limit(q.limit).toArray(),
+    bookingsCol.countDocuments(filter),
+  ]);
+  return ok(
+    res,
+    docs.map((booking) =>
+      serializeBooking(booking, {
+        canCancel: booking.status === 'Pending',
+        canPay: booking.status === 'Completed' && !['Paid', 'Refunded'].includes(booking.paymentStatus),
+      }),
+    ),
+    200,
+    { pagination: paginationMeta(total, q.page, q.limit) },
+  );
+});
+
+app.get('/api/customer/bookings/:id', requireAuth, requireRole(ROLES.CUSTOMER), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const booking = await bookingsCol.findOne({ _id: new ObjectId(id), customerId: req.user.id });
+  if (!booking) throw new ApiError(404, 'Booking not found.');
+
+  const [txnDocs, review] = await Promise.all([
+    transactionsCol.find({ bookingId: booking._id }).sort({ createdAt: -1 }).toArray(),
+    reviewsCol.findOne({ bookingId: booking._id }),
+  ]);
+
+  return ok(
+    res,
+    serializeBooking(booking, {
+      canCancel: booking.status === 'Pending',
+      canPay: booking.status === 'Completed' && !['Paid', 'Refunded'].includes(booking.paymentStatus),
+      canReview: booking.status === 'Completed' && booking.paymentStatus === 'Paid' && !review,
+      hasReview: Boolean(review),
+      transactions: txnDocs.map(serializeTransaction),
+    }),
+  );
+});
+
+app.patch('/api/customer/bookings/:id/cancel', formLimiter, requireAuth, requireRole(ROLES.CUSTOMER), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const bookingId = new ObjectId(id);
+  const booking = await bookingsCol.findOne({ _id: bookingId, customerId: req.user.id });
+  if (!booking) throw new ApiError(404, 'Booking not found.');
+  if (booking.status !== 'Pending') {
+    throw new ApiError(409, `Only pending booking requests can be cancelled. This booking is ${booking.status}.`);
+  }
+
+  const now = new Date();
+  const updated = await bookingsCol.findOneAndUpdate(
+    { _id: bookingId, customerId: req.user.id, status: 'Pending' },
+    {
+      $set: {
+        status: 'Cancelled',
+        cancelledBy: 'customer',
+        cancellationReason: 'Cancelled by customer before confirmation',
+        cancelledAt: now,
+        updatedAt: now,
+      },
+      $push: {
+        statusHistory: {
+          status: 'Cancelled',
+          changedBy: 'customer',
+          changedById: req.user.id,
+          changedAt: now,
+          note: 'Booking request cancelled by customer',
+        },
+      },
+    },
+    { returnDocument: 'after' },
+  );
+  if (!updated) throw new ApiError(409, 'This booking request has already been processed.');
+
+  await notify({
+    userId: booking.managerId,
+    type: 'booking_cancelled',
+    title: 'Booking request cancelled',
+    message: `${req.user.name} cancelled the pending booking ${booking.bookingCode}.`,
+    link: `/dashboard/manager/bookings/${bookingId}`,
+  });
+
+  return ok(
+    res,
+    serializeBooking(updated, {
+      canCancel: false,
+      canPay: false,
+      canReview: false,
+      hasReview: false,
+      transactions: [],
+    }),
+  );
+});
+
+app.get('/api/customer/payments', requireAuth, requireRole(ROLES.CUSTOMER), async (req, res) => {
+  const q = parse(paymentListQuerySchema, req.query);
+  const baseMatch = { customerId: req.user.id };
+  const filter = transactionFilterFromQuery(q, baseMatch);
+  const skip = (q.page - 1) * q.limit;
+  const [docs, total, summary] = await Promise.all([
+    transactionsCol.find(filter).sort(transactionSortToMongo(q.sort)).skip(skip).limit(q.limit).toArray(),
+    transactionsCol.countDocuments(filter),
+    summarizeTransactions(baseMatch),
+  ]);
+  return ok(res, docs.map(serializeTransaction), 200, {
+    pagination: paginationMeta(total, q.page, q.limit),
+    summary,
+  });
+});
+
+/* ============================================================================
+ * 16. WISHLIST (optional feature for customers)
+ * ========================================================================== */
+
+app.get('/api/wishlist', requireAuth, requireRole(ROLES.CUSTOMER), async (req, res) => {
+  const rows = await wishlistsCol.find({ userId: req.user.id }).sort({ createdAt: -1 }).toArray();
+  if (!rows.length) return ok(res, [], 200, { total: 0 });
+
+  const packageIds = rows.map((row) => row.packageId).filter(Boolean);
+  const activeIds = await getActiveManagerIds();
+  const docs = await packagesCol
+    .find({
+      _id: { $in: packageIds },
+      isPublished: true,
+      isDeleted: { $ne: true },
+      managerId: { $in: activeIds },
+    })
+    .toArray();
+  const decorated = await decoratePackageDocs(docs, { managerMode: 'summary' });
+  const byId = new Map(decorated.map((pkg) => [pkg.id, pkg]));
+  const items = [];
+  for (const row of rows) {
+    const pkg = byId.get(safeId(row.packageId));
+    if (pkg) items.push({ ...pkg, addedToWishlistAt: row.createdAt });
+  }
+  return ok(res, items, 200, { total: items.length });
+});
+
+app.post('/api/wishlist/:packageId', formLimiter, requireAuth, requireRole(ROLES.CUSTOMER), async (req, res) => {
+  const packageId = toObjectId(req.params.packageId, 'package id');
+  await findPublicPackageOrThrow(packageId);
+
+  const now = new Date();
+  const result = await wishlistsCol.updateOne(
+    { userId: req.user.id, packageId },
+    { $setOnInsert: { userId: req.user.id, packageId, createdAt: now } },
+    { upsert: true },
+  );
+  return ok(
+    res,
+    { packageId: safeId(packageId), saved: true },
+    result.upsertedCount ? 201 : 200,
+  );
+});
+
+app.delete('/api/wishlist/:packageId', requireAuth, requireRole(ROLES.CUSTOMER), async (req, res) => {
+  const packageId = toObjectId(req.params.packageId, 'package id');
+  const result = await wishlistsCol.deleteOne({ userId: req.user.id, packageId });
+  if (!result.deletedCount) throw new ApiError(404, 'This package is not in your wishlist.');
+  return ok(res, { packageId: safeId(packageId), saved: false });
+});
+
+/* ============================================================================
