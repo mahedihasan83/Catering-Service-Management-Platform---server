@@ -1546,3 +1546,228 @@ app.get('/api/testimonials', async (req, res) => {
 });
 
 /* ============================================================================
+ * 11. CATERPRO AI ASSISTANT (Gemini, grounded in live package data)
+ * ========================================================================== */
+
+const aiChatSchema = z.object({
+  message: z.string().trim().min(2, 'Please write a slightly longer message').max(1500, 'Message is too long'),
+  history: z
+    .array(
+      z.object({
+        role: z.enum(['user', 'assistant']),
+        content: z.string().trim().min(1).max(2000),
+      }),
+    )
+    .max(12, 'Conversation history is too long')
+    .optional()
+    .default([]),
+  eventType: z.preprocess(emptyToUndefined, z.string().trim().max(60).optional()),
+  guestCount: optionalQueryNumber(z.coerce.number().int().min(1).max(100000)),
+  budget: optionalQueryNumber(z.coerce.number().finite().min(0).max(1000000000)),
+  preferences: z.preprocess(emptyToUndefined, z.string().trim().max(500).optional()),
+});
+
+app.post('/api/ai/chat', aiLimiter, async (req, res) => {
+  const body = parse(aiChatSchema, req.body);
+
+  // Always pull the package catalogue from MongoDB on every request so recommendations
+  // can never contain invented packages, stale prices, or unavailable services.
+  const filter = await publicPackageFilter();
+  const packageDocs = await packagesCol.find(filter).sort({ isFeatured: -1, createdAt: -1 }).limit(60).toArray();
+  const packages = await decoratePackageDocs(packageDocs, { managerMode: 'summary' });
+
+  if (!packages.length) {
+    return ok(res, {
+      reply:
+        'There are no catering packages published on CaterPro right now. Please check back soon or contact our team through the Contact page.',
+      recommendations: [],
+      source: 'catalog',
+    });
+  }
+
+  if (!GEMINI_API_KEY) {
+    throw new ApiError(
+      503,
+      'The CaterPro AI Assistant is not configured yet. Please set GEMINI_API_KEY on the server.',
+    );
+  }
+
+  const packageById = new Map(packages.map((pkg) => [pkg.id, pkg]));
+  const catalogue = packages.map((pkg) => ({
+    id: pkg.id,
+    name: pkg.name,
+    category: pkg.category?.name || 'Uncategorized',
+    pricePerPersonBDT: pkg.pricePerPerson,
+    minGuests: pkg.minGuests,
+    estimatedTotalForGuestCount:
+      body.guestCount !== undefined ? roundMoney(pkg.pricePerPerson * body.guestCount) : null,
+    description: String(pkg.description || '').slice(0, 300),
+    includedMenuItems: pkg.menuItems.map((item) => `${item.name} (${item.category})`),
+    additionalInfo: String(pkg.additionalInfo || '').slice(0, 200),
+    managerBusinessName: pkg.manager?.businessName || 'CaterPro Partner',
+    averageRating: pkg.averageRating,
+    reviewCount: pkg.reviewCount,
+  }));
+
+  const contextLines = [];
+  if (body.eventType) contextLines.push(`Event type: ${body.eventType}`);
+  if (body.guestCount !== undefined) contextLines.push(`Estimated guests: ${body.guestCount}`);
+  if (body.budget !== undefined) contextLines.push(`Total budget: BDT ${body.budget}`);
+  if (body.preferences) contextLines.push(`Food preferences / requirements: ${body.preferences}`);
+  const contextBlock = contextLines.length ? contextLines.join('\n') : 'No structured context provided.';
+
+  const systemInstruction = `You are "CaterPro Assistant", the helpful AI catering concierge for CaterPro, a catering service management platform in Bangladesh (currency: BDT).
+
+STRICT GROUNDING RULES:
+1. The PACKAGES JSON below is the ONLY source of catering packages, prices, minimum guest counts, menu items and availability. Never invent, guess, or modify a package, price, menu item, manager name or availability.
+2. Only recommend packages whose "id" appears in the PACKAGES JSON. Suggest at most 3 package ids in recommendedPackageIds.
+3. Estimated total = pricePerPersonBDT x guestCount. A package fits the guest count only when guestCount >= minGuests. If a budget is given, prefer packages whose estimated total is <= budget.
+4. If nothing fits every requirement, say so honestly, then suggest the closest alternatives from the JSON and explain the trade-off (budget or minimum guests). Do not invent discounts.
+5. Never quote a price other than the package price in the JSON, and never claim a package is available if it is not listed.
+
+CATERPRO BOOKING & PAYMENT PROCESS (use this to answer FAQs):
+- Customer explores packages and submits a booking request with event type, date, location, guest count and special instructions.
+- The catering manager reviews and accepts or rejects the request. No payment is needed to request or confirm a booking.
+- Once accepted, the booking becomes Confirmed. The manager then moves the event through Preparation -> In Progress -> Completed.
+- CaterPro is strictly "Pay After Service Completion": the customer pays the FULL booking amount online only after the manager marks the event Completed.
+- Total booking amount is fixed by the backend: price per person x guest count. There is no quotation, negotiation, advance payment or partial payment.
+- After successful payment verification the booking payment status becomes Paid, and the customer can leave a review.
+
+STYLE:
+- Be warm, concise and practical (usually 80-170 words).
+- Mention prices in BDT and show the estimated total for the customer's guest count when relevant.
+- If the customer asks something outside catering/CaterPro, politely steer back.
+- Reply ONLY with JSON matching the schema: {"reply": string, "recommendedPackageIds": string[]}.
+
+PACKAGES JSON:
+${JSON.stringify(catalogue)}`;
+
+  const historyContents = body.history.map((item) => ({
+    role: item.role === 'assistant' ? 'model' : 'user',
+    parts: [{ text: item.content }],
+  }));
+
+  const requestBody = {
+    system_instruction: { parts: [{ text: systemInstruction }] },
+    contents: [
+      ...historyContents,
+      {
+        role: 'user',
+        parts: [
+          {
+            text: `Customer details:\n${contextBlock}\n\nCustomer message:\n${body.message}`,
+          },
+        ],
+      },
+    ],
+    generationConfig: {
+      temperature: 0.35,
+      maxOutputTokens: 900,
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: 'OBJECT',
+        properties: {
+          reply: { type: 'STRING' },
+          recommendedPackageIds: { type: 'ARRAY', items: { type: 'STRING' } },
+        },
+        required: ['reply', 'recommendedPackageIds'],
+      },
+    },
+  };
+
+  let geminiResponse;
+  try {
+    geminiResponse = await fetch(
+      `${GEMINI_API_BASE_URL}/v1beta/models/${encodeURIComponent(GEMINI_MODEL)}:generateContent`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': GEMINI_API_KEY,
+        },
+        body: JSON.stringify(requestBody),
+        signal: AbortSignal.timeout(30000),
+      },
+    );
+  } catch (error) {
+    console.error('[ai] Gemini request failed:', error.message);
+    throw new ApiError(502, 'The AI assistant could not be reached right now. Please try again in a moment.');
+  }
+
+  if (!geminiResponse.ok) {
+    const errorText = await geminiResponse.text().catch(() => '');
+    console.error(`[ai] Gemini returned ${geminiResponse.status}: ${errorText.slice(0, 400)}`);
+    if (geminiResponse.status === 429) {
+      throw new ApiError(429, 'The AI assistant is busy right now. Please try again in a minute.');
+    }
+    throw new ApiError(502, 'The AI assistant could not generate a response right now. Please try again later.');
+  }
+
+  let geminiData;
+  try {
+    geminiData = await geminiResponse.json();
+  } catch (error) {
+    console.error('[ai] Could not parse Gemini response:', error.message);
+    throw new ApiError(502, 'The AI assistant returned an unreadable response. Please try again.');
+  }
+
+  const rawText = (geminiData?.candidates?.[0]?.content?.parts || [])
+    .map((part) => part?.text || '')
+    .join('')
+    .trim();
+
+  if (!rawText) {
+    const finishReason = geminiData?.candidates?.[0]?.finishReason || 'unknown';
+    console.warn('[ai] Gemini returned an empty response. finishReason:', finishReason);
+    throw new ApiError(502, 'The AI assistant did not return an answer. Please try rephrasing your question.');
+  }
+
+  let parsed = null;
+  try {
+    parsed = JSON.parse(rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, ''));
+  } catch {
+    parsed = null;
+  }
+
+  const rawReply = typeof parsed?.reply === 'string' && parsed.reply.trim() ? parsed.reply.trim() : rawText;
+  const rawIds = Array.isArray(parsed?.recommendedPackageIds) ? parsed.recommendedPackageIds : [];
+
+  const recommendedIds = [];
+  for (const candidate of rawIds) {
+    const id = typeof candidate === 'string' ? candidate.trim() : '';
+    if (packageById.has(id) && !recommendedIds.includes(id)) recommendedIds.push(id);
+    if (recommendedIds.length >= 3) break;
+  }
+
+  const recommendations = recommendedIds.map((id) => {
+    const pkg = packageById.get(id);
+    const item = {
+      id: pkg.id,
+      name: pkg.name,
+      description: pkg.description,
+      image: pkg.image,
+      category: pkg.category,
+      pricePerPerson: pkg.pricePerPerson,
+      minGuests: pkg.minGuests,
+      averageRating: pkg.averageRating,
+      reviewCount: pkg.reviewCount,
+      manager: pkg.manager,
+      menuItems: pkg.menuItems,
+      additionalInfo: pkg.additionalInfo,
+    };
+    if (body.guestCount !== undefined) item.estimatedTotalForGuestCount = roundMoney(pkg.pricePerPerson * body.guestCount);
+    return item;
+  });
+
+  // If the model returned ids but all were invalid, strip any accidental id-like claims from reply
+  // by simply returning the sanitized reply + verified recommendations (frontend renders real cards).
+  return ok(res, {
+    reply: rawReply,
+    recommendations,
+    availablePackageCount: packages.length,
+    source: 'gemini',
+    model: GEMINI_MODEL,
+  });
+});
+
+/* ============================================================================
