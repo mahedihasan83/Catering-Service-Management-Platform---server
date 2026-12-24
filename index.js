@@ -1831,3 +1831,152 @@ app.post('/api/uploads/image', formLimiter, requireAuth, upload.single('image'),
 });
 
 /* ============================================================================
+ * 13. AUTHENTICATED PROFILE, NOTIFICATIONS & PARTNER APPLICATIONS
+ * ========================================================================== */
+
+app.get('/api/me', requireAuth, async (req, res) => {
+  const unreadCount = await notificationsCol.countDocuments({ userId: req.user.id, read: false });
+  return ok(res, {
+    user: req.user,
+    managerProfile: req.managerProfile ? serializeManagerProfile(req.managerProfile) : null,
+    unreadNotifications: unreadCount,
+    permissions: {
+      canManagePlatform: req.user.role === ROLES.ADMIN,
+      canManageCatering: req.user.role === ROLES.MANAGER,
+      canBook: req.user.role === ROLES.CUSTOMER,
+    },
+  });
+});
+
+app.patch('/api/profile', formLimiter, requireAuth, async (req, res) => {
+  const body = parse(profileUpdateSchema, req.body);
+  const update = {};
+  for (const key of ['name', 'image', 'phone', 'address']) {
+    if (body[key] !== undefined) update[key] = body[key];
+  }
+  if (!Object.keys(update).length) throw new ApiError(400, 'No profile fields were provided to update.');
+
+  const now = new Date();
+  update.updatedAt = now;
+  await users.updateOne({ _id: req.user.id }, { $set: update });
+
+  // If a manager changes their personal name/image, keep empty business fields in sync.
+  if (req.user.role === ROLES.MANAGER) {
+    const managerUpdate = { updatedAt: now };
+    if (body.name !== undefined) managerUpdate.nameSnapshot = body.name;
+    if (Object.keys(managerUpdate).length > 1) {
+      await managers.updateOne({ userId: req.user.id }, { $set: managerUpdate });
+    }
+  }
+
+  const updated = await users.findOne({ _id: req.user.id });
+  const data = { user: serializeUser(updated) };
+  if (req.user.role === ROLES.MANAGER) {
+    const profile = await managers.findOne({ userId: req.user.id });
+    data.managerProfile = serializeManagerProfile(profile);
+  }
+  return ok(res, data);
+});
+
+app.get('/api/notifications', requireAuth, async (req, res) => {
+  const q = parse(
+    z.object({
+      limit: limitSchema(30, 50),
+      unreadOnly: z.preprocess(emptyToUndefined, z.enum(['true', 'false']).optional()),
+    }),
+    req.query,
+  );
+  const filter = { userId: req.user.id };
+  if (q.unreadOnly === 'true') filter.read = false;
+  const [docs, unreadCount] = await Promise.all([
+    notificationsCol.find(filter).sort({ createdAt: -1 }).limit(q.limit).toArray(),
+    notificationsCol.countDocuments({ userId: req.user.id, read: false }),
+  ]);
+  return ok(
+    res,
+    docs.map((doc) => ({
+      id: safeId(doc._id),
+      type: doc.type,
+      title: doc.title,
+      message: doc.message,
+      link: doc.link || '',
+      read: Boolean(doc.read),
+      readAt: doc.readAt || null,
+      createdAt: doc.createdAt || null,
+    })),
+    200,
+    { unreadCount },
+  );
+});
+
+app.patch('/api/notifications/read-all', requireAuth, async (req, res) => {
+  const now = new Date();
+  const result = await notificationsCol.updateMany(
+    { userId: req.user.id, read: false },
+    { $set: { read: true, readAt: now } },
+  );
+  return ok(res, { modifiedCount: result.modifiedCount });
+});
+
+app.patch('/api/notifications/:id/read', requireAuth, async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const notificationId = new ObjectId(id);
+  const now = new Date();
+  const updated = await notificationsCol.findOneAndUpdate(
+    { _id: notificationId, userId: req.user.id },
+    { $set: { read: true, readAt: now } },
+    { returnDocument: 'after' },
+  );
+  if (!updated) throw new ApiError(404, 'Notification not found.');
+  return ok(res, {
+    id: safeId(updated._id),
+    type: updated.type,
+    title: updated.title,
+    message: updated.message,
+    link: updated.link || '',
+    read: Boolean(updated.read),
+    readAt: updated.readAt || null,
+    createdAt: updated.createdAt || null,
+  });
+});
+
+// A customer applies to become a catering partner. Only an admin can approve and
+// promote the account, so nobody can self-assign the manager role.
+app.post('/api/partner-applications', formLimiter, requireAuth, requireRole(ROLES.CUSTOMER), async (req, res) => {
+  const body = parse(partnerApplicationSchema, req.body);
+  const pending = await applicationsCol.findOne({ applicantId: req.user.id, status: 'Pending' });
+  if (pending) throw new ApiError(409, 'You already have a pending partner application. Please wait for admin review.');
+
+  const now = new Date();
+  const doc = {
+    applicantId: req.user.id,
+    applicantName: req.user.name,
+    applicantEmail: req.user.email,
+    businessName: body.businessName,
+    description: body.description,
+    contactNumber: body.contactNumber,
+    address: body.address,
+    businessImage: body.businessImage || '',
+    status: 'Pending',
+    adminNote: '',
+    reviewedBy: '',
+    reviewedAt: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const result = await applicationsCol.insertOne(doc);
+  await notifyAdmins({
+    type: 'partner_application',
+    title: 'New catering partner application',
+    message: `${req.user.name} applied with "${body.businessName}". Review it in Manage Catering Managers.`,
+    link: '/dashboard/admin/managers',
+  });
+  return ok(res, serializeApplication({ ...doc, _id: result.insertedId }), 201);
+});
+
+app.get('/api/partner-applications/me', requireAuth, async (req, res) => {
+  const doc = await applicationsCol.findOne({ applicantId: req.user.id }, { sort: { createdAt: -1 } });
+  return ok(res, doc ? serializeApplication(doc) : null);
+});
+
+/* ============================================================================
