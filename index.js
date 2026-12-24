@@ -716,3 +716,156 @@ function sortToMongo(sort) {
 }
 
 /* ============================================================================
+ * 5. BETTER AUTH (MongoDB adapter + email/password + Google + JWT plugin)
+ * ========================================================================== */
+
+if (!ADMIN_EMAIL || !ADMIN_PASSWORD) {
+  console.warn('[seed] ADMIN_EMAIL / ADMIN_PASSWORD not set. No admin will be seeded automatically.');
+}
+
+const auth = betterAuth({
+  baseURL: APP_URL,
+  basePath: '/api/auth',
+  secret: BETTER_AUTH_SECRET,
+  database: mongodbAdapter(db),
+  trustedOrigins: [...new Set([...CLIENT_ORIGINS, APP_URL, SERVER_URL])],
+  emailAndPassword: {
+    enabled: true,
+    minPasswordLength: 8,
+    maxPasswordLength: 128,
+  },
+  socialProviders: GOOGLE_ENABLED
+    ? {
+        google: {
+          clientId: GOOGLE_CLIENT_ID,
+          clientSecret: GOOGLE_CLIENT_SECRET,
+        },
+      }
+    : {},
+  user: {
+    additionalFields: {
+      // input:false is the critical guard that stops clients from self-assigning roles.
+      role: { type: 'string', defaultValue: ROLES.CUSTOMER, input: false },
+      phone: { type: 'string', required: false, defaultValue: '', input: true },
+      address: { type: 'string', required: false, defaultValue: '', input: true },
+    },
+  },
+  session: {
+    expiresIn: 60 * 60 * 24 * 7,
+    updateAge: 60 * 60 * 24,
+  },
+  advanced: {
+    useSecureCookies: APP_IS_HTTPS,
+    defaultCookieAttributes: APP_IS_HTTPS
+      ? { httpOnly: true, secure: true, sameSite: 'none', path: '/' }
+      : { httpOnly: true, secure: false, sameSite: 'lax', path: '/' },
+    // BetterAuth's MongoDB adapter stores ids as ObjectId by default. Providing a
+    // string id generator makes every BetterAuth id (user._id, session.userId,
+    // account.userId ...) a plain 32-char hex string, so the rest of this API can
+    // safely match them with the string userId values on our own collections.
+    database: {
+      generateId: () => crypto.randomBytes(16).toString('hex'),
+    },
+  },
+  databaseHooks: {
+    user: {
+      create: {
+        // Defence in depth: every signup starts as customer, regardless of payload.
+        before: async (user) => ({ data: { ...user, role: ROLES.CUSTOMER } }),
+      },
+    },
+  },
+  hooks: {
+    before: createAuthMiddleware(async (ctx) => {
+      if (ctx.path === '/sign-up/email') {
+        const password = ctx.body?.password;
+        if (typeof password !== 'string' || !isStrongPassword(password)) {
+          throw new BetterAuthAPIError('BAD_REQUEST', { message: PASSWORD_POLICY_MESSAGE });
+        }
+      }
+    }),
+  },
+  plugins: [
+    jwt({
+      jwt: {
+        issuer: APP_URL,
+        audience: APP_URL,
+        expirationTime: JWT_EXPIRATION,
+        definePayload: ({ user }) => ({
+          id: user.id,
+          email: user.email,
+          name: user.name,
+          role: user.role,
+        }),
+      },
+    }),
+  ],
+});
+
+/* ============================================================================
+ * 6. AUTH MIDDLEWARE (Bearer JWT verified with BetterAuth JWKS; role from DB)
+ * ========================================================================== */
+
+const JWKS = createRemoteJWKSet(new URL(`${APP_URL}/api/auth/jwks`));
+
+async function verifyJwt(token) {
+  try {
+    const { payload } = await jwtVerify(token, JWKS, {
+      issuer: APP_URL,
+      audience: APP_URL,
+    });
+    return payload;
+  } catch (error) {
+    const code = String(error?.code || '');
+    if (code === 'ERR_JWT_EXPIRED') {
+      throw new ApiError(401, 'Your access token has expired. Please refresh your token and try again.');
+    }
+    if (code.startsWith('ERR_JWKS')) {
+      console.error('[auth] Unable to fetch BetterAuth JWKS:', error.message);
+      throw new ApiError(503, 'Authentication service is temporarily unavailable.');
+    }
+    throw new ApiError(401, 'Invalid authentication token.');
+  }
+}
+
+async function resolveUserFromRequest(req) {
+  const header = req.headers.authorization;
+  if (typeof header !== 'string' || !header.trim()) {
+    throw new ApiError(401, 'Authentication required. Send your Bearer token in the Authorization header.');
+  }
+  const match = /^Bearer\s+(\S+)$/i.exec(header.trim());
+  if (!match) throw new ApiError(401, 'Authentication required. Use the format: Authorization: Bearer <token>');
+
+  const payload = await verifyJwt(match[1]);
+  const userId = typeof payload.sub === 'string' ? payload.sub : '';
+  if (!userId) throw new ApiError(401, 'Invalid authentication token.');
+
+  const user = await users.findOne({ _id: userId });
+  if (!user) throw new ApiError(401, 'This account no longer exists.');
+
+  const role = ALL_ROLES.includes(user.role) ? user.role : ROLES.CUSTOMER;
+  return { ...serializeUser(user), role };
+}
+
+const requireAuth = async (req, res, next) => {
+  req.user = await resolveUserFromRequest(req);
+
+  if (req.user.role === ROLES.MANAGER) {
+    const profile = await managers.findOne({ userId: req.user.id });
+    if (!profile || profile.status !== 'active') {
+      throw new ApiError(403, 'Your catering manager account is inactive. Please contact the platform admin.');
+    }
+    req.managerProfile = profile;
+  }
+  next();
+};
+
+const requireRole = (...allowedRoles) => (req, res, next) => {
+  if (!req.user) throw new ApiError(401, 'Authentication required.');
+  if (!allowedRoles.includes(req.user.role)) {
+    throw new ApiError(403, 'You do not have permission to perform this action.');
+  }
+  next();
+};
+
+/* ============================================================================
