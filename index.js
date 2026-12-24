@@ -34,6 +34,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setServers as setDnsServers } from 'node:dns';
+import { isIP } from 'node:net';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -65,6 +67,21 @@ if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
 
 const MONGODB_URI = String(process.env.MONGODB_URI || '').trim();
 if (!MONGODB_URI) throw new Error('Missing required environment variable: MONGODB_URI');
+
+// Optional local DNS troubleshooting for MongoDB Atlas SRV/TXT lookups. Some
+// networks' default resolvers refuse Node's direct DNS queries (querySrv
+// ECONNREFUSED); set MONGODB_DNS_SERVERS=8.8.8.8,1.1.1.1 to use public DNS.
+const MONGODB_DNS_SERVERS = String(process.env.MONGODB_DNS_SERVERS || '')
+  .split(',')
+  .map((server) => server.trim())
+  .filter(Boolean);
+if (MONGODB_DNS_SERVERS.length) {
+  const invalidDnsServers = MONGODB_DNS_SERVERS.filter((server) => !isIP(server));
+  if (invalidDnsServers.length) {
+    throw new Error('MONGODB_DNS_SERVERS must be a comma-separated list of DNS server IP addresses (e.g. 8.8.8.8,1.1.1.1).');
+  }
+  setDnsServers(MONGODB_DNS_SERVERS);
+}
 
 const BETTER_AUTH_SECRET = String(process.env.BETTER_AUTH_SECRET || '').trim();
 if (BETTER_AUTH_SECRET.length < 32) {
