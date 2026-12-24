@@ -3350,3 +3350,879 @@ app.post('/api/payments/ipn', async (req, res) => {
 });
 
 /* ============================================================================
+ * 18. CATERING MANAGER DASHBOARD APIs
+ * ========================================================================== */
+
+async function getExistingCategoryOrThrow(categoryId) {
+  const category = await categories.findOne({ _id: new ObjectId(categoryId) });
+  if (!category) throw new ApiError(400, 'Selected category does not exist.');
+  return category;
+}
+
+async function getOwnManagerPackageOrThrow(packageObjectId, managerId) {
+  const doc = await packagesCol.findOne({
+    _id: packageObjectId,
+    managerId,
+    isDeleted: { $ne: true },
+  });
+  if (!doc) throw new ApiError(404, 'Catering package not found.');
+  return doc;
+}
+
+async function getOwnManagerBookingOrThrow(bookingObjectId, managerId) {
+  const doc = await bookingsCol.findOne({ _id: bookingObjectId, managerId });
+  if (!doc) throw new ApiError(404, 'Booking not found.');
+  return doc;
+}
+
+app.get('/api/manager/profile', requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
+  return ok(res, {
+    user: req.user,
+    business: serializeManagerProfile(req.managerProfile),
+  });
+});
+
+app.patch('/api/manager/profile', formLimiter, requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
+  const body = parse(managerProfileUpdateSchema, req.body);
+  const now = new Date();
+  const businessUpdate = {};
+  const personalUpdate = {};
+
+  for (const key of ['businessName', 'description', 'contactNumber', 'address', 'businessImage']) {
+    if (body[key] !== undefined) businessUpdate[key] = body[key];
+  }
+  for (const key of ['name', 'image', 'phone']) {
+    if (body[key] !== undefined) personalUpdate[key] = body[key];
+  }
+  if (!Object.keys(businessUpdate).length && !Object.keys(personalUpdate).length) {
+    throw new ApiError(400, 'No profile fields were provided to update.');
+  }
+
+  if (Object.keys(businessUpdate).length) {
+    businessUpdate.updatedAt = now;
+    await managers.updateOne({ userId: req.user.id }, { $set: businessUpdate });
+  }
+  if (Object.keys(personalUpdate).length) {
+    personalUpdate.updatedAt = now;
+    await users.updateOne({ _id: req.user.id }, { $set: personalUpdate });
+  }
+
+  const [userDoc, profile] = await Promise.all([
+    users.findOne({ _id: req.user.id }),
+    managers.findOne({ userId: req.user.id }),
+  ]);
+  return ok(res, { user: serializeUser(userDoc), business: serializeManagerProfile(profile) });
+});
+
+app.get('/api/manager/overview', requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
+  const managerId = req.user.id;
+  const monthKeys = lastNMonthKeys(12);
+  const monthStart = startOfMonthsAgo(12);
+
+  const [
+    totalPackages,
+    [bookingFacets],
+    [transactionFacets],
+    recentBookings,
+    awaitingPaymentEvents,
+    monthlyRevenueRows,
+    monthlyBookingRows,
+    popularPackages,
+    [ratingStats],
+  ] = await Promise.all([
+    packagesCol.countDocuments({ managerId, isDeleted: { $ne: true } }),
+    bookingsCol
+      .aggregate([
+        { $match: { managerId } },
+        {
+          $facet: {
+            totals: [
+              {
+                $group: {
+                  _id: null,
+                  totalBookings: { $sum: 1 },
+                  pendingRequests: { $sum: { $cond: [{ $eq: ['$status', 'Pending'] }, 1, 0] } },
+                  confirmedBookings: { $sum: { $cond: [{ $in: ['$status', CONFIRMED_LIKE_STATUSES] }, 1, 0] } },
+                  activeEvents: {
+                    $sum: {
+                      $cond: [{ $in: ['$status', ['Confirmed', 'Preparation', 'In Progress']] }, 1, 0],
+                    },
+                  },
+                  completedEvents: { $sum: { $cond: [{ $eq: ['$status', 'Completed'] }, 1, 0] } },
+                  awaitingPaymentCount: {
+                    $sum: {
+                      $cond: [
+                        { $and: [{ $eq: ['$status', 'Completed'] }, { $in: ['$paymentStatus', AWAITING_PAYMENT_STATUSES] }] },
+                        1,
+                        0,
+                      ],
+                    },
+                  },
+                  awaitingPaymentAmount: {
+                    $sum: {
+                      $cond: [
+                        { $and: [{ $eq: ['$status', 'Completed'] }, { $in: ['$paymentStatus', AWAITING_PAYMENT_STATUSES] }] },
+                        '$totalAmount',
+                        0,
+                      ],
+                    },
+                  },
+                },
+              },
+            ],
+            byStatus: [{ $group: { _id: '$status', count: { $sum: 1 } } }],
+            byPaymentStatus: [
+              { $group: { _id: '$paymentStatus', count: { $sum: 1 }, amount: { $sum: '$totalAmount' } } },
+            ],
+          },
+        },
+      ])
+      .toArray(),
+    transactionsCol
+      .aggregate([
+        { $match: { managerId } },
+        {
+          $facet: {
+            totals: [
+              { $match: { status: 'Paid' } },
+              { $group: { _id: null, totalRevenueReceived: { $sum: '$amount' }, successfulTransactions: { $sum: 1 } } },
+            ],
+            byStatus: [{ $group: { _id: '$status', count: { $sum: 1 }, amount: { $sum: '$amount' } } }],
+          },
+        },
+      ])
+      .toArray(),
+    bookingsCol.find({ managerId }).sort({ createdAt: -1 }).limit(5).toArray(),
+    bookingsCol
+      .find({ managerId, status: 'Completed', paymentStatus: { $in: AWAITING_PAYMENT_STATUSES } })
+      .sort({ eventDate: 1 })
+      .limit(5)
+      .toArray(),
+    transactionsCol
+      .aggregate([
+        { $match: { managerId, status: 'Paid', paidAt: { $gte: monthStart } } },
+        {
+          $group: {
+            _id: { $dateToString: { format: '%Y-%m', date: '$paidAt', timezone: 'UTC' } },
+            revenue: { $sum: '$amount' },
+            transactions: { $sum: 1 },
+          },
+        },
+      ])
+      .toArray(),
+    bookingsCol
+      .aggregate([
+        { $match: { managerId, createdAt: { $gte: monthStart } } },
+        {
+          $group: {
+            _id: { $dateToString: { format: '%Y-%m', date: '$createdAt', timezone: 'UTC' } },
+            bookings: { $sum: 1 },
+            completed: { $sum: { $cond: [{ $eq: ['$status', 'Completed'] }, 1, 0] } },
+          },
+        },
+      ])
+      .toArray(),
+    bookingsCol
+      .aggregate([
+        { $match: { managerId } },
+        {
+          $group: {
+            _id: '$packageId',
+            packageName: { $first: '$packageSnapshot.packageName' },
+            bookings: { $sum: 1 },
+            completedEvents: { $sum: { $cond: [{ $eq: ['$status', 'Completed'] }, 1, 0] } },
+            paidRevenue: {
+              $sum: { $cond: [{ $eq: ['$paymentStatus', 'Paid'] }, '$totalAmount', 0] },
+            },
+          },
+        },
+        { $sort: { bookings: -1, paidRevenue: -1 } },
+        { $limit: 5 },
+      ])
+      .toArray(),
+    reviewsCol
+      .aggregate([
+        { $match: { managerId } },
+        { $group: { _id: null, averageRating: { $avg: '$rating' }, reviewCount: { $sum: 1 } } },
+      ])
+      .toArray(),
+  ]);
+
+  const totals = bookingFacets?.totals?.[0] || {
+    totalBookings: 0,
+    pendingRequests: 0,
+    confirmedBookings: 0,
+    activeEvents: 0,
+    completedEvents: 0,
+    awaitingPaymentCount: 0,
+    awaitingPaymentAmount: 0,
+  };
+  const revenueTotals = transactionFacets?.totals?.[0] || {
+    totalRevenueReceived: 0,
+    successfulTransactions: 0,
+  };
+
+  const paymentByStatus = Object.fromEntries(TRANSACTION_STATUSES.map((status) => [status, { count: 0, amount: 0 }]));
+  for (const row of transactionFacets?.byStatus || []) {
+    if (paymentByStatus[row._id]) paymentByStatus[row._id] = { count: row.count, amount: roundMoney(row.amount) };
+  }
+  const bookingPaymentByStatus = Object.fromEntries(PAYMENT_STATUSES.map((status) => [status, { count: 0, amount: 0 }]));
+  for (const row of bookingFacets?.byPaymentStatus || []) {
+    if (bookingPaymentByStatus[row._id]) {
+      bookingPaymentByStatus[row._id] = { count: row.count, amount: roundMoney(row.amount) };
+    }
+  }
+
+  return ok(res, {
+    stats: {
+      totalPackages,
+      totalBookingRequests: totals.totalBookings,
+      pendingRequests: totals.pendingRequests,
+      confirmedBookings: totals.confirmedBookings,
+      activeEvents: totals.activeEvents,
+      completedEvents: totals.completedEvents,
+      completedEventsAwaitingPayment: totals.awaitingPaymentCount,
+      awaitingPaymentAmount: roundMoney(totals.awaitingPaymentAmount),
+      totalRevenueReceived: roundMoney(revenueTotals.totalRevenueReceived),
+      successfulTransactions: revenueTotals.successfulTransactions,
+      averageRating: roundRating(ratingStats?.averageRating || 0),
+      reviewCount: ratingStats?.reviewCount || 0,
+    },
+    paymentOverview: {
+      totalRevenueReceived: roundMoney(revenueTotals.totalRevenueReceived),
+      successfulTransactions: revenueTotals.successfulTransactions,
+      pendingPaymentsAmount: roundMoney(totals.awaitingPaymentAmount),
+      pendingPaymentsCount: totals.awaitingPaymentCount,
+      transactionsByStatus: Object.fromEntries(
+        TRANSACTION_STATUSES.map((status) => [
+          status,
+          { count: paymentByStatus[status].count, amount: paymentByStatus[status].amount },
+        ]),
+      ),
+      bookingPaymentStatus: PAYMENT_STATUSES.map((status) => ({
+        paymentStatus: status,
+        count: bookingPaymentByStatus[status].count,
+        amount: bookingPaymentByStatus[status].amount,
+      })),
+    },
+    bookingStatusDistribution: (bookingFacets?.byStatus || []).map((row) => ({ status: row._id, count: row.count })),
+    monthlyRevenue: fillMonthlySeries(monthKeys, monthlyRevenueRows, (month, row) => ({
+      month,
+      revenue: roundMoney(row.revenue || 0),
+      transactions: row.transactions || 0,
+    })),
+    monthlyBookings: fillMonthlySeries(monthKeys, monthlyBookingRows, (month, row) => ({
+      month,
+      bookings: row.bookings || 0,
+      completed: row.completed || 0,
+    })),
+    popularPackages: popularPackages.map((row) => ({
+      packageId: safeId(row._id),
+      packageName: row.packageName || 'Catering Package',
+      bookings: row.bookings,
+      completedEvents: row.completedEvents,
+      paidRevenue: roundMoney(row.paidRevenue || 0),
+    })),
+    recentBookings: recentBookings.map((booking) => serializeBooking(booking)),
+    awaitingPaymentEvents: awaitingPaymentEvents.map((booking) => serializeBooking(booking)),
+  });
+});
+
+/* ---------------------------- Manager: Packages --------------------------- */
+
+app.get('/api/manager/packages', requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
+  const q = parse(managerPackageQuerySchema, req.query);
+  const filter = { managerId: req.user.id, isDeleted: { $ne: true } };
+
+  if (q.search) filter.name = { $regex: escapeRegex(q.search), $options: 'i' };
+  if (q.category) {
+    const categoryFilter = await resolveCategoryFilter(q.category);
+    if (!categoryFilter) return ok(res, [], 200, { pagination: paginationMeta(0, q.page, q.limit) });
+    filter.categoryId = categoryFilter;
+  }
+  if (q.isPublished !== undefined) filter.isPublished = q.isPublished === 'true';
+
+  const skip = (q.page - 1) * q.limit;
+  const [docs, total] = await Promise.all([
+    packagesCol.find(filter).sort(sortToMongo(q.sort)).skip(skip).limit(q.limit).toArray(),
+    packagesCol.countDocuments(filter),
+  ]);
+  const data = await decoratePackageDocs(docs, { managerMode: 'none' });
+  return ok(res, data, 200, { pagination: paginationMeta(total, q.page, q.limit) });
+});
+
+app.post('/api/manager/packages', formLimiter, requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
+  const body = parse(packageCreateSchema, req.body);
+  const category = await getExistingCategoryOrThrow(body.categoryId);
+  const now = new Date();
+  const images = [...new Set([body.image, ...(body.images || [])].filter(Boolean))].slice(0, 6);
+
+  const doc = {
+    managerId: req.user.id,
+    name: body.name,
+    description: body.description,
+    categoryId: category._id,
+    image: body.image,
+    images,
+    pricePerPerson: roundMoney(body.pricePerPerson),
+    minGuests: body.minGuests,
+    menuItems: body.menuItems.map((item) => ({
+      _id: new ObjectId(),
+      name: item.name,
+      description: item.description,
+      category: item.category,
+      image: item.image || '',
+    })),
+    additionalInfo: body.additionalInfo || '',
+    isPublished: body.isPublished,
+    isFeatured: body.isFeatured,
+    isDeleted: false,
+    deletedAt: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const result = await packagesCol.insertOne(doc);
+  const data = await getOneDecoratedPackage({ ...doc, _id: result.insertedId }, { managerMode: 'none' });
+  return ok(res, data, 201);
+});
+
+app.get('/api/manager/packages/:id', requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const doc = await getOwnManagerPackageOrThrow(new ObjectId(id), req.user.id);
+  return ok(res, await getOneDecoratedPackage(doc, { managerMode: 'none' }));
+});
+
+app.patch('/api/manager/packages/:id', formLimiter, requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const body = parse(packageUpdateSchema, req.body);
+  if (!Object.keys(body).length) throw new ApiError(400, 'No package fields were provided to update.');
+
+  const existing = await getOwnManagerPackageOrThrow(new ObjectId(id), req.user.id);
+  const update = { updatedAt: new Date() };
+
+  if (body.name !== undefined) update.name = body.name;
+  if (body.description !== undefined) update.description = body.description;
+  if (body.additionalInfo !== undefined) update.additionalInfo = body.additionalInfo;
+  if (body.pricePerPerson !== undefined) update.pricePerPerson = roundMoney(body.pricePerPerson);
+  if (body.minGuests !== undefined) update.minGuests = body.minGuests;
+  if (body.isPublished !== undefined) update.isPublished = body.isPublished;
+  if (body.isFeatured !== undefined) update.isFeatured = body.isFeatured;
+
+  if (body.categoryId !== undefined) {
+    const category = await getExistingCategoryOrThrow(body.categoryId);
+    update.categoryId = category._id;
+  }
+
+  if (body.image !== undefined || body.images !== undefined) {
+    const existingImages = Array.isArray(existing.images) && existing.images.length
+      ? existing.images
+      : [existing.image].filter(Boolean);
+    let primaryImage = body.image !== undefined ? body.image : existing.image;
+    if (body.image === undefined && body.images !== undefined) {
+      if (body.images.length && !body.images.includes(primaryImage)) primaryImage = body.images[0];
+    }
+    const gallerySource = body.images !== undefined ? body.images : existingImages;
+    update.image = primaryImage;
+    update.images = [...new Set([primaryImage, ...gallerySource].filter(Boolean))].slice(0, 6);
+  }
+
+  if (body.menuItems !== undefined) {
+    update.menuItems = body.menuItems.map((item) => ({
+      _id: new ObjectId(),
+      name: item.name,
+      description: item.description,
+      category: item.category,
+      image: item.image || '',
+    }));
+  }
+
+  const updated = await packagesCol.findOneAndUpdate(
+    { _id: existing._id, managerId: req.user.id, isDeleted: { $ne: true } },
+    { $set: update },
+    { returnDocument: 'after' },
+  );
+  if (!updated) throw new ApiError(404, 'Catering package not found.');
+  return ok(res, await getOneDecoratedPackage(updated, { managerMode: 'none' }));
+});
+
+app.delete('/api/manager/packages/:id', requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const now = new Date();
+  // Soft delete: existing bookings keep their packageSnapshot and no history is lost.
+  const updated = await packagesCol.findOneAndUpdate(
+    { _id: new ObjectId(id), managerId: req.user.id, isDeleted: { $ne: true } },
+    { $set: { isDeleted: true, isPublished: false, deletedAt: now, updatedAt: now } },
+    { returnDocument: 'after' },
+  );
+  if (!updated) throw new ApiError(404, 'Catering package not found.');
+  return ok(res, {
+    id: safeId(updated._id),
+    deleted: true,
+    message: 'Package removed from the catalogue. Existing bookings retain their saved package and menu details.',
+  });
+});
+
+app.post('/api/manager/packages/:id/items', formLimiter, requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const item = parse(menuItemSchema, req.body);
+  const existing = await getOwnManagerPackageOrThrow(new ObjectId(id), req.user.id);
+  if ((existing.menuItems || []).length >= 50) throw new ApiError(400, 'A package can contain at most 50 menu items.');
+
+  const newItem = {
+    _id: new ObjectId(),
+    name: item.name,
+    description: item.description,
+    category: item.category,
+    image: item.image || '',
+  };
+  const updated = await packagesCol.findOneAndUpdate(
+    { _id: existing._id, managerId: req.user.id, isDeleted: { $ne: true } },
+    { $push: { menuItems: newItem }, $set: { updatedAt: new Date() } },
+    { returnDocument: 'after' },
+  );
+  if (!updated) throw new ApiError(404, 'Catering package not found.');
+  const [decorated, menuItem] = await Promise.all([
+    getOneDecoratedPackage(updated, { managerMode: 'none' }),
+    Promise.resolve(serializeMenuItem(newItem)),
+  ]);
+  return ok(res, { package: decorated, menuItem }, 201);
+});
+
+app.patch('/api/manager/packages/:id/items/:itemId', formLimiter, requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
+  const { id, itemId } = parse(z.object({ id: objectIdString, itemId: objectIdString }), req.params);
+  const body = parse(menuItemSchema.partial(), req.body);
+  const existing = await getOwnManagerPackageOrThrow(new ObjectId(id), req.user.id);
+  const itemObjectId = new ObjectId(itemId);
+  const existingItem = (existing.menuItems || []).find((item) => safeId(item._id) === itemId);
+  if (!existingItem) throw new ApiError(404, 'Menu item not found in this package.');
+
+  const update = { updatedAt: new Date() };
+  for (const key of ['name', 'description', 'category', 'image']) {
+    if (body[key] !== undefined) update[`menuItems.$.${key}`] = body[key] || (key === 'image' ? '' : body[key]);
+  }
+  if (Object.keys(update).length === 1) throw new ApiError(400, 'No menu item fields were provided to update.');
+
+  const updated = await packagesCol.findOneAndUpdate(
+    { _id: existing._id, managerId: req.user.id, isDeleted: { $ne: true }, 'menuItems._id': itemObjectId },
+    { $set: update },
+    { returnDocument: 'after' },
+  );
+  if (!updated) throw new ApiError(404, 'Menu item not found in this package.');
+  return ok(res, await getOneDecoratedPackage(updated, { managerMode: 'none' }));
+});
+
+app.delete('/api/manager/packages/:id/items/:itemId', requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
+  const { id, itemId } = parse(z.object({ id: objectIdString, itemId: objectIdString }), req.params);
+  const existing = await getOwnManagerPackageOrThrow(new ObjectId(id), req.user.id);
+  const itemObjectId = new ObjectId(itemId);
+  const itemExists = (existing.menuItems || []).some((item) => safeId(item._id) === itemId);
+  if (!itemExists) throw new ApiError(404, 'Menu item not found in this package.');
+  if ((existing.menuItems || []).length <= 1) {
+    throw new ApiError(400, 'A package must contain at least one menu item.');
+  }
+
+  const updated = await packagesCol.findOneAndUpdate(
+    { _id: existing._id, managerId: req.user.id, isDeleted: { $ne: true } },
+    { $pull: { menuItems: { _id: itemObjectId } }, $set: { updatedAt: new Date() } },
+    { returnDocument: 'after' },
+  );
+  return ok(res, await getOneDecoratedPackage(updated, { managerMode: 'none' }));
+});
+
+/* ------------------------ Manager: Booking Requests ----------------------- */
+
+app.get('/api/manager/bookings', requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
+  const q = parse(managerBookingListQuerySchema, req.query);
+  const filter = bookingFilterFromQuery(q, { managerId: req.user.id });
+  const skip = (q.page - 1) * q.limit;
+
+  const [docs, total, statusRows] = await Promise.all([
+    bookingsCol.find(filter).sort(bookingSortToMongo(q.sort)).skip(skip).limit(q.limit).toArray(),
+    bookingsCol.countDocuments(filter),
+    bookingsCol
+      .aggregate([{ $match: { managerId: req.user.id } }, { $group: { _id: '$status', count: { $sum: 1 } } }])
+      .toArray(),
+  ]);
+
+  const statusCounts = Object.fromEntries(BOOKING_STATUSES.map((status) => [status, 0]));
+  for (const row of statusRows) if (row._id in statusCounts) statusCounts[row._id] = row.count;
+
+  return ok(res, docs.map((booking) => serializeBooking(booking)), 200, {
+    pagination: paginationMeta(total, q.page, q.limit),
+    statusCounts,
+  });
+});
+
+app.get('/api/manager/bookings/:id', requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const booking = await getOwnManagerBookingOrThrow(new ObjectId(id), req.user.id);
+  const transactions = await transactionsCol.find({ bookingId: booking._id }).sort({ createdAt: -1 }).toArray();
+  const review = await reviewsCol.findOne({ bookingId: booking._id });
+  return ok(
+    res,
+    serializeBooking(booking, {
+      transactions: transactions.map(serializeTransaction),
+      review: review ? serializeReview(review) : null,
+    }),
+  );
+});
+
+app.patch('/api/manager/bookings/:id/accept', formLimiter, requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const bookingId = new ObjectId(id);
+  const booking = await getOwnManagerBookingOrThrow(bookingId, req.user.id);
+  if (booking.status !== 'Pending') {
+    throw new ApiError(409, `Only pending booking requests can be accepted. This booking is ${booking.status}.`);
+  }
+
+  const now = new Date();
+  const updated = await bookingsCol.findOneAndUpdate(
+    { _id: bookingId, managerId: req.user.id, status: 'Pending' },
+    {
+      $set: { status: 'Confirmed', acceptedAt: now, updatedAt: now },
+      $push: {
+        statusHistory: {
+          status: 'Confirmed',
+          changedBy: 'manager',
+          changedById: req.user.id,
+          changedAt: now,
+          note: 'Booking request accepted by catering manager',
+        },
+      },
+    },
+    { returnDocument: 'after' },
+  );
+  if (!updated) throw new ApiError(409, 'This booking request has already been processed.');
+
+  const dateText = new Date(updated.eventDate).toLocaleDateString('en-GB', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+  await notify({
+    userId: updated.customerId,
+    type: 'booking_accepted',
+    title: 'Booking request accepted',
+    message: `${updated.managerBusinessName || 'Your catering manager'} accepted booking ${updated.bookingCode} for ${dateText}. No payment is required yet.`,
+    link: `/dashboard/customer/bookings/${bookingId}`,
+  });
+  queueEmail({
+    to: updated.customerEmail,
+    subject: `Booking ${updated.bookingCode} accepted — CaterPro`,
+    text: `Good news! ${updated.managerBusinessName || 'Your catering manager'} accepted your booking request for ${updated.packageSnapshot?.packageName || 'your catering package'} on ${dateText}. No payment is required at this stage.`,
+    html: emailLayout(
+      'Your booking request was accepted',
+      [
+        `Hello ${updated.customerName || 'there'},`,
+        `${updated.managerBusinessName || 'Your catering manager'} accepted your booking request for "${updated.packageSnapshot?.packageName || 'your catering package'}".`,
+        `Event date: ${dateText}`,
+        `Booking code: ${updated.bookingCode}`,
+        'Your booking is now Confirmed. No payment is required at this stage — you will pay the full amount only after the event is completed.',
+      ],
+      `/dashboard/customer/bookings/${bookingId}`,
+    ),
+  });
+
+  return ok(res, serializeBooking(updated, { allowedNextStatuses: nextStatusesFor(updated) }));
+});
+
+app.patch('/api/manager/bookings/:id/reject', formLimiter, requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const body = parse(rejectBookingSchema, req.body);
+  const bookingId = new ObjectId(id);
+  const booking = await getOwnManagerBookingOrThrow(bookingId, req.user.id);
+  if (booking.status !== 'Pending') {
+    throw new ApiError(409, `Only pending booking requests can be rejected. This booking is ${booking.status}.`);
+  }
+
+  const now = new Date();
+  const reason = body.reason || 'The catering manager is unavailable for this event date.';
+  const updated = await bookingsCol.findOneAndUpdate(
+    { _id: bookingId, managerId: req.user.id, status: 'Pending' },
+    {
+      $set: {
+        status: 'Rejected',
+        rejectionReason: reason,
+        rejectedAt: now,
+        updatedAt: now,
+      },
+      $push: {
+        statusHistory: {
+          status: 'Rejected',
+          changedBy: 'manager',
+          changedById: req.user.id,
+          changedAt: now,
+          note: reason,
+        },
+      },
+    },
+    { returnDocument: 'after' },
+  );
+  if (!updated) throw new ApiError(409, 'This booking request has already been processed.');
+
+  await notify({
+    userId: updated.customerId,
+    type: 'booking_rejected',
+    title: 'Booking request declined',
+    message: `Booking ${updated.bookingCode} was declined. Reason: ${reason}`,
+    link: `/dashboard/customer/bookings/${bookingId}`,
+  });
+  queueEmail({
+    to: updated.customerEmail,
+    subject: `Update on booking ${updated.bookingCode} — CaterPro`,
+    text: `Unfortunately ${updated.managerBusinessName || 'the catering manager'} could not accept booking ${updated.bookingCode}. Reason: ${reason}`,
+    html: emailLayout(
+      'Booking request declined',
+      [
+        `Hello ${updated.customerName || 'there'},`,
+        `${updated.managerBusinessName || 'The catering manager'} could not accept your booking request ${updated.bookingCode}.`,
+        `Reason: ${reason}`,
+        'You can explore other catering packages and submit a new request at any time.',
+      ],
+      `/dashboard/customer/bookings/${bookingId}`,
+    ),
+  });
+
+  return ok(res, serializeBooking(updated));
+});
+
+app.patch('/api/manager/bookings/:id/status', formLimiter, requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const body = parse(progressBookingSchema, req.body);
+  const bookingId = new ObjectId(id);
+  const booking = await getOwnManagerBookingOrThrow(bookingId, req.user.id);
+
+  if (booking.status === body.status) {
+    throw new ApiError(400, `This booking is already marked as ${body.status}.`);
+  }
+  const expectedNext = NEXT_EVENT_STATUS[booking.status];
+  if (!expectedNext) {
+    throw new ApiError(
+      409,
+      `Event progress cannot be updated from "${booking.status}". Only Confirmed bookings move through Preparation, In Progress and Completed.`,
+    );
+  }
+  if (body.status !== expectedNext) {
+    throw new ApiError(409, `Invalid status transition: ${booking.status} → ${body.status}. The next allowed status is ${expectedNext}.`);
+  }
+
+  const now = new Date();
+  const update = {
+    $set: { status: body.status, updatedAt: now },
+    $push: {
+      statusHistory: {
+        status: body.status,
+        changedBy: 'manager',
+        changedById: req.user.id,
+        changedAt: now,
+        note:
+          body.status === 'Completed'
+            ? 'Catering service completed. Customer can now pay the full amount.'
+            : `Event moved to ${body.status}`,
+      },
+    },
+  };
+  if (body.status === 'Completed') {
+    update.$set.completedAt = now;
+    // paymentStatus is deliberately NOT modified here. Only verified payment callbacks may set Paid.
+  }
+
+  const updated = await bookingsCol.findOneAndUpdate(
+    { _id: bookingId, managerId: req.user.id, status: booking.status },
+    update,
+    { returnDocument: 'after' },
+  );
+  if (!updated) throw new ApiError(409, 'The booking status changed while updating. Please refresh and try again.');
+
+  if (body.status === 'Completed') {
+    const amountText = Number(updated.totalAmount).toLocaleString('en-US');
+    await notify({
+      userId: updated.customerId,
+      type: 'service_completed',
+      title: 'Catering service completed — payment now available',
+      message: `Booking ${updated.bookingCode} is complete. You can now pay BDT ${amountText} securely through CaterPro.`,
+      link: `/dashboard/customer/bookings/${bookingId}`,
+    });
+    queueEmail({
+      to: updated.customerEmail,
+      subject: `Your catering service is complete — pay for booking ${updated.bookingCode}`,
+      text: `The catering service for booking ${updated.bookingCode} has been marked Completed. You can now pay the full amount of BDT ${amountText} securely from your CaterPro dashboard.`,
+      html: emailLayout(
+        'Catering service completed',
+        [
+          `Hello ${updated.customerName || 'there'},`,
+          `${updated.managerBusinessName || 'Your catering manager'} has marked booking ${updated.bookingCode} as Completed.`,
+          `Amount due: BDT ${amountText} (full payment).`,
+          'Payment is now available in your dashboard. CaterPro never asks for advance or partial payments.',
+        ],
+        `/dashboard/customer/bookings/${bookingId}`,
+      ),
+    });
+  }
+
+  return ok(res, serializeBooking(updated));
+});
+
+/* ------------------------- Manager: Confirmed Events ---------------------- */
+
+app.get('/api/manager/events', requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
+  const q = parse(eventsQuerySchema, req.query);
+  const filter = { managerId: req.user.id, status: { $in: ACCEPTED_EVENT_STATUSES } };
+
+  if (q.phase === 'upcoming') filter.status = { $in: ['Confirmed', 'Preparation'] };
+  else if (q.phase === 'ongoing') filter.status = 'In Progress';
+  else if (q.phase === 'completed') filter.status = 'Completed';
+
+  if (q.search) {
+    const rx = { $regex: escapeRegex(q.search), $options: 'i' };
+    filter.$or = [
+      { customerName: rx },
+      { bookingCode: rx },
+      { eventLocation: rx },
+      { eventType: rx },
+      { 'packageSnapshot.packageName': rx },
+    ];
+  }
+
+  let sort;
+  if (q.sort) sort = bookingSortToMongo(q.sort);
+  else if (q.phase === 'completed') sort = { eventDate: -1, createdAt: -1 };
+  else if (q.phase === 'upcoming' || q.phase === 'ongoing') sort = { eventDate: 1, createdAt: 1 };
+  else sort = { createdAt: -1 };
+
+  const skip = (q.page - 1) * q.limit;
+  const [docs, total, statusRows] = await Promise.all([
+    bookingsCol.find(filter).sort(sort).skip(skip).limit(q.limit).toArray(),
+    bookingsCol.countDocuments(filter),
+    bookingsCol
+      .aggregate([
+        { $match: { managerId: req.user.id, status: { $in: ACCEPTED_EVENT_STATUSES } } },
+        { $group: { _id: '$status', count: { $sum: 1 } } },
+      ])
+      .toArray(),
+  ]);
+
+  const byStatus = Object.fromEntries(ACCEPTED_EVENT_STATUSES.map((status) => [status, 0]));
+  for (const row of statusRows) if (row._id in byStatus) byStatus[row._id] = row.count;
+  const counts = {
+    upcoming: byStatus.Confirmed + byStatus.Preparation,
+    ongoing: byStatus['In Progress'],
+    completed: byStatus.Completed,
+    all: ACCEPTED_EVENT_STATUSES.reduce((sum, status) => sum + byStatus[status], 0),
+  };
+
+  return ok(res, docs.map((booking) => serializeBooking(booking)), 200, {
+    pagination: paginationMeta(total, q.page, q.limit),
+    counts,
+    byStatus,
+  });
+});
+
+app.get('/api/manager/calendar', requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
+  const q = parse(calendarQuerySchema, req.query);
+  const now = new Date();
+  let from = q.from ? new Date(q.from) : new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1));
+  let to = q.to ? new Date(q.to) : new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 2, 0, 23, 59, 59, 999));
+  if (q.from && /^\d{4}-\d{2}-\d{2}$/.test(String(q.from).trim())) from = new Date(`${String(q.from).trim()}T00:00:00.000Z`);
+  if (q.to && /^\d{4}-\d{2}-\d{2}$/.test(String(q.to).trim())) to = new Date(`${String(q.to).trim()}T23:59:59.999Z`);
+  if (from.getTime() > to.getTime()) throw new ApiError(400, 'Start date cannot be after end date.');
+  if (to.getTime() - from.getTime() > 370 * 24 * 60 * 60 * 1000) {
+    throw new ApiError(400, 'Calendar range cannot exceed 370 days.');
+  }
+
+  const docs = await bookingsCol
+    .find({
+      managerId: req.user.id,
+      status: { $in: ACCEPTED_EVENT_STATUSES },
+      eventDate: { $gte: from, $lte: to },
+    })
+    .sort({ eventDate: 1 })
+    .toArray();
+
+  const events = docs.map((booking) => ({
+    id: safeId(booking._id),
+    bookingCode: booking.bookingCode,
+    title: `${booking.packageSnapshot?.packageName || 'Catering'} — ${booking.customerName}`,
+    eventDate: booking.eventDate,
+    status: booking.status,
+    paymentStatus: booking.paymentStatus,
+    eventType: booking.eventType,
+    eventLocation: booking.eventLocation,
+    guestCount: booking.guestCount,
+    customerName: booking.customerName,
+    packageName: booking.packageSnapshot?.packageName || '',
+    totalAmount: booking.totalAmount,
+  }));
+
+  return ok(res, events, 200, {
+    from: from.toISOString(),
+    to: to.toISOString(),
+    total: events.length,
+  });
+});
+
+/* ------------------------ Manager: Payments & Revenue --------------------- */
+
+app.get('/api/manager/payments', requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
+  const q = parse(paymentListQuerySchema, req.query);
+  const baseMatch = { managerId: req.user.id };
+  const filter = transactionFilterFromQuery(q, baseMatch);
+  const skip = (q.page - 1) * q.limit;
+
+  const [docs, total, summary, awaitingPaymentBookings] = await Promise.all([
+    transactionsCol.find(filter).sort(transactionSortToMongo(q.sort)).skip(skip).limit(q.limit).toArray(),
+    transactionsCol.countDocuments(filter),
+    summarizeTransactions(baseMatch),
+    bookingsCol
+      .find({ managerId: req.user.id, status: 'Completed', paymentStatus: { $in: AWAITING_PAYMENT_STATUSES } })
+      .sort({ eventDate: 1 })
+      .limit(20)
+      .toArray(),
+  ]);
+
+  return ok(res, docs.map(serializeTransaction), 200, {
+    pagination: paginationMeta(total, q.page, q.limit),
+    summary: {
+      ...summary,
+      awaitingPaymentBookingsCount: await bookingsCol.countDocuments({ managerId: req.user.id, status: 'Completed', paymentStatus: { $in: AWAITING_PAYMENT_STATUSES } }),
+    },
+    awaitingPaymentBookings: awaitingPaymentBookings.map((booking) => serializeBooking(booking)),
+  });
+});
+
+app.get('/api/manager/payments/awaiting', requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
+  const docs = await bookingsCol
+    .find({ managerId: req.user.id, status: 'Completed', paymentStatus: { $in: AWAITING_PAYMENT_STATUSES } })
+    .sort({ eventDate: 1 })
+    .toArray();
+  const totalAmount = roundMoney(docs.reduce((sum, booking) => sum + (Number(booking.totalAmount) || 0), 0));
+  return ok(res, docs.map((booking) => serializeBooking(booking)), 200, {
+    total: docs.length,
+    totalAmount,
+  });
+});
+
+app.get('/api/manager/payments/:transactionId', requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
+  const { transactionId } = parse(z.object({ transactionId: z.string().trim().min(3).max(100) }), req.params);
+  const transaction = await transactionsCol.findOne({ transactionId, managerId: req.user.id });
+  if (!transaction) throw new ApiError(404, 'Transaction not found.');
+  const booking = await bookingsCol.findOne({ _id: transaction.bookingId, managerId: req.user.id });
+  return ok(res, {
+    transaction: serializeTransaction(transaction),
+    booking: booking
+      ? {
+          id: safeId(booking._id),
+          bookingCode: booking.bookingCode,
+          customerName: booking.customerName,
+          packageName: booking.packageSnapshot?.packageName || '',
+          eventDate: booking.eventDate,
+          totalAmount: booking.totalAmount,
+          status: booking.status,
+          paymentStatus: booking.paymentStatus,
+        }
+      : null,
+  });
+});
+
+/* ============================================================================
