@@ -1329,3 +1329,220 @@ app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: false, limit: '1mb' }));
 
 /* ============================================================================
+ * 10. HEALTH & PUBLIC CATALOGUE APIs
+ * ========================================================================== */
+
+async function getActiveManagerIds() {
+  const rows = await managers.find({ status: 'active' }).project({ userId: 1 }).toArray();
+  return rows.map((row) => row.userId).filter(Boolean);
+}
+
+async function publicPackageFilter(extra = {}) {
+  const activeIds = await getActiveManagerIds();
+  return {
+    ...extra,
+    isPublished: true,
+    isDeleted: { $ne: true },
+    managerId: { $in: activeIds },
+  };
+}
+
+async function findPublicPackageOrThrow(packageObjectId) {
+  const activeIds = await getActiveManagerIds();
+  if (!activeIds.length) throw new ApiError(404, 'Catering package not found.');
+  const doc = await packagesCol.findOne({
+    _id: packageObjectId,
+    isPublished: true,
+    isDeleted: { $ne: true },
+    managerId: { $in: activeIds },
+  });
+  if (!doc) throw new ApiError(404, 'Catering package not found.');
+  return doc;
+}
+
+async function resolveCategoryFilter(value) {
+  if (/^[a-f\d]{24}$/i.test(value)) return new ObjectId(value);
+  const category = await categories.findOne({ slug: String(value).trim().toLowerCase() });
+  return category ? category._id : null;
+}
+
+function serializeReview(review) {
+  return {
+    id: safeId(review._id),
+    bookingId: safeId(review.bookingId),
+    packageId: safeId(review.packageId),
+    managerId: review.managerId || '',
+    rating: Number(review.rating) || 0,
+    comment: review.comment || '',
+    customerName: review.customerName || 'CaterPro Customer',
+    customerImage: review.customerImage || '',
+    packageName: review.packageName || '',
+    createdAt: review.createdAt || null,
+  };
+}
+
+function serializeApplication(doc, extras = {}) {
+  return {
+    id: safeId(doc._id),
+    applicantId: doc.applicantId,
+    applicantName: doc.applicantName || extras.applicantName || '',
+    applicantEmail: doc.applicantEmail || extras.applicantEmail || '',
+    businessName: doc.businessName,
+    description: doc.description || '',
+    contactNumber: doc.contactNumber || '',
+    address: doc.address || '',
+    businessImage: doc.businessImage || '',
+    status: doc.status,
+    adminNote: doc.adminNote || '',
+    reviewedBy: doc.reviewedBy || '',
+    reviewedAt: doc.reviewedAt || null,
+    createdAt: doc.createdAt || null,
+    updatedAt: doc.updatedAt || null,
+  };
+}
+
+app.get('/', (req, res) => {
+  ok(res, {
+    name: 'CaterPro API',
+    description: 'Catering Service Management Platform — REST API',
+    version: '1.0.0',
+    status: 'running',
+    health: '/api/health',
+    authBase: '/api/auth',
+    timestamp: new Date().toISOString(),
+  });
+});
+
+app.get('/api/health', async (req, res) => {
+  try {
+    await db.command({ ping: 1 });
+  } catch (error) {
+    console.error('[health] MongoDB ping failed:', error.message);
+    throw new ApiError(503, 'Database is unavailable.');
+  }
+  ok(res, {
+    status: 'ok',
+    database: 'connected',
+    environment: NODE_ENV,
+    uptimeSeconds: Math.round(process.uptime()),
+    timestamp: new Date().toISOString(),
+  });
+});
+
+app.get('/api/categories', async (req, res) => {
+  const activeIds = await getActiveManagerIds();
+  const [categoryDocs, countRows] = await Promise.all([
+    categories.find({ isActive: true }).sort({ order: 1, name: 1 }).toArray(),
+    activeIds.length
+      ? packagesCol
+          .aggregate([
+            {
+              $match: {
+                isDeleted: { $ne: true },
+                isPublished: true,
+                managerId: { $in: activeIds },
+              },
+            },
+            { $group: { _id: '$categoryId', packageCount: { $sum: 1 } } },
+          ])
+          .toArray()
+      : [],
+  ]);
+  const countMap = new Map(countRows.map((row) => [safeId(row._id), row.packageCount]));
+  ok(
+    res,
+    categoryDocs.map((category) => serializeCategory(category, countMap.get(safeId(category._id)) || 0)),
+  );
+});
+
+// Public package listing: search, category, price range, guest count, sorting and pagination
+// are all executed by MongoDB (not by filtering an already-downloaded array on the client).
+app.get('/api/packages', async (req, res) => {
+  const q = parse(publicPackageQuerySchema, req.query);
+
+  if (q.minPrice !== undefined && q.maxPrice !== undefined && q.minPrice > q.maxPrice) {
+    throw new ApiError(400, 'Minimum price cannot be greater than maximum price.');
+  }
+
+  const filter = await publicPackageFilter();
+  if (q.search) filter.name = { $regex: escapeRegex(q.search), $options: 'i' };
+
+  if (q.category) {
+    const categoryFilter = await resolveCategoryFilter(q.category);
+    if (!categoryFilter) {
+      return ok(res, [], 200, paginationMeta(0, q.page, q.limit));
+    }
+    filter.categoryId = categoryFilter;
+  }
+
+  if (q.minPrice !== undefined || q.maxPrice !== undefined) {
+    filter.pricePerPerson = {};
+    if (q.minPrice !== undefined) filter.pricePerPerson.$gte = q.minPrice;
+    if (q.maxPrice !== undefined) filter.pricePerPerson.$lte = q.maxPrice;
+  }
+  if (q.guests !== undefined) filter.minGuests = { $lte: q.guests };
+
+  const skip = (q.page - 1) * q.limit;
+  const [docs, total] = await Promise.all([
+    packagesCol.find(filter).sort(sortToMongo(q.sort)).skip(skip).limit(q.limit).toArray(),
+    packagesCol.countDocuments(filter),
+  ]);
+  const data = await decoratePackageDocs(docs, { managerMode: 'summary' });
+  return ok(res, data, 200, paginationMeta(total, q.page, q.limit));
+});
+
+app.get('/api/packages/featured', async (req, res) => {
+  const q = parse(z.object({ limit: limitSchema(6, 12) }), req.query);
+  const baseFilter = await publicPackageFilter();
+
+  const [featuredDocs, latestDocs] = await Promise.all([
+    packagesCol.find({ ...baseFilter, isFeatured: true }).sort({ createdAt: -1 }).limit(q.limit).toArray(),
+    packagesCol.find(baseFilter).sort({ createdAt: -1 }).limit(q.limit).toArray(),
+  ]);
+
+  const seen = new Set();
+  const docs = [];
+  for (const doc of [...featuredDocs, ...latestDocs]) {
+    const id = safeId(doc._id);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    docs.push(doc);
+    if (docs.length >= q.limit) break;
+  }
+
+  const data = await decoratePackageDocs(docs, { managerMode: 'summary' });
+  return ok(res, data, 200, { total: data.length });
+});
+
+app.get('/api/packages/:id', async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const doc = await findPublicPackageOrThrow(new ObjectId(id));
+  const data = await getOneDecoratedPackage(doc, { managerMode: 'full' });
+  const latestReviews = await reviewsCol.find({ packageId: doc._id }).sort({ createdAt: -1 }).limit(3).toArray();
+  data.reviews = latestReviews.map(serializeReview);
+  return ok(res, data);
+});
+
+app.get('/api/packages/:id/reviews', async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const pkg = await findPublicPackageOrThrow(new ObjectId(id));
+  const { page, limit, skip } = paginationOnly(req);
+  const filter = { packageId: pkg._id };
+  const [docs, total] = await Promise.all([
+    reviewsCol.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
+    reviewsCol.countDocuments(filter),
+  ]);
+  return ok(res, docs.map(serializeReview), 200, paginationMeta(total, page, limit));
+});
+
+app.get('/api/testimonials', async (req, res) => {
+  const q = parse(z.object({ limit: limitSchema(6, 12) }), req.query);
+  const docs = await reviewsCol
+    .find({ comment: { $ne: '' } })
+    .sort({ createdAt: -1 })
+    .limit(q.limit)
+    .toArray();
+  return ok(res, docs.map(serializeReview), 200, { total: docs.length });
+});
+
+/* ============================================================================
