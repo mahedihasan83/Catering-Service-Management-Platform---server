@@ -1771,3 +1771,63 @@ ${JSON.stringify(catalogue)}`;
 });
 
 /* ============================================================================
+ * 12. IMAGE UPLOADS (Cloudinary when configured, local /uploads fallback)
+ * ========================================================================== */
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024, files: 1 },
+  fileFilter(req, file, callback) {
+    const allowed = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+    if (!allowed.includes(file.mimetype)) {
+      return callback(new ApiError(400, 'Only JPG, PNG, WEBP or GIF images are allowed.'));
+    }
+    return callback(null, true);
+  },
+});
+
+const MIME_EXTENSION = {
+  'image/jpeg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+};
+
+function uploadBufferToCloudinary(buffer) {
+  return new Promise((resolve, reject) => {
+    const stream = cloudinary.uploader.upload_stream(
+      {
+        folder: 'caterpro',
+        resource_type: 'image',
+        transformation: [{ width: 1600, height: 1600, crop: 'limit', quality: 'auto', fetch_format: 'auto' }],
+      },
+      (error, result) => {
+        if (error) return reject(error);
+        return resolve(result);
+      },
+    );
+    stream.end(buffer);
+  });
+}
+
+app.post('/api/uploads/image', formLimiter, requireAuth, upload.single('image'), async (req, res) => {
+  if (!req.file) throw new ApiError(400, 'An image file is required. Use multipart/form-data with field name "image".');
+
+  if (CLOUDINARY_ENABLED) {
+    let result;
+    try {
+      result = await uploadBufferToCloudinary(req.file.buffer);
+    } catch (error) {
+      console.error('[upload] Cloudinary upload failed:', error.message);
+      throw new ApiError(502, 'Image upload failed. Please try again.');
+    }
+    return ok(res, { url: result.secure_url, publicId: result.public_id, provider: 'cloudinary' }, 201);
+  }
+
+  const extension = MIME_EXTENSION[req.file.mimetype] || '.jpg';
+  const filename = `${Date.now()}-${crypto.randomUUID()}${extension}`;
+  await fs.promises.writeFile(path.join(UPLOADS_DIR, filename), req.file.buffer);
+  return ok(res, { url: `${SERVER_URL}/uploads/${filename}`, publicId: filename, provider: 'local' }, 201);
+});
+
+/* ============================================================================
