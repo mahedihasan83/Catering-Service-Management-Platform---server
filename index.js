@@ -2841,3 +2841,512 @@ app.delete('/api/wishlist/:packageId', requireAuth, requireRole(ROLES.CUSTOMER),
 });
 
 /* ============================================================================
+ * 17. PAYMENTS — SSLCommerz (initiate, server-side verification, IPN, callbacks)
+ * ========================================================================== */
+
+function appendQueryParams(baseUrl, params) {
+  const url = new URL(baseUrl);
+  for (const [key, value] of Object.entries(params || {})) {
+    if (value !== undefined && value !== null && value !== '') url.searchParams.set(key, String(value));
+  }
+  return url.toString();
+}
+
+async function failActivePayment(transaction, nextStatus, reason) {
+  const now = new Date();
+  const updated = await transactionsCol.findOneAndUpdate(
+    { _id: transaction._id, status: 'Pending' },
+    {
+      $set: {
+        status: nextStatus,
+        failureReason: reason,
+        failedAt: now,
+        updatedAt: now,
+      },
+      $unset: { activeKey: '' },
+    },
+    { returnDocument: 'after' },
+  );
+  if (updated) {
+    // Only move the booking from Pending -> Failed. Never touch a Paid booking.
+    await bookingsCol.updateOne(
+      { _id: transaction.bookingId, paymentStatus: 'Pending' },
+      { $set: { paymentStatus: 'Failed', updatedAt: now } },
+    );
+  }
+  return updated;
+}
+
+async function validateSslPayment(valId) {
+  const url = new URL(`${SSL_BASE_URL}/validator/api/validationserverAPI.php`);
+  url.searchParams.set('val_id', valId);
+  url.searchParams.set('store_id', SSL_STORE_ID);
+  url.searchParams.set('store_passwd', SSL_STORE_PASSWORD);
+  url.searchParams.set('format', 'json');
+
+  const response = await fetch(url, { method: 'GET', signal: AbortSignal.timeout(20000) });
+  if (!response.ok) throw new Error(`SSLCommerz validator returned HTTP ${response.status}`);
+  return response.json();
+}
+
+/**
+ * Verifies a payment exclusively with SSLCommerz's validation API. Amount, currency,
+ * transaction id and status are all checked before a booking can ever become Paid.
+ * Returns { status: 'paid' | 'failed' | 'not_found', reason?, transaction?, booking? }.
+ * Network errors are thrown so callbacks can leave the transaction Pending for IPN retry.
+ */
+async function finalizePayment(tranId, valId) {
+  if (!PAYMENT_CONFIGURED) throw new ApiError(503, buildVerificationMissingMessage());
+
+  const transaction = await transactionsCol.findOne({ transactionId: tranId });
+  if (!transaction) return { status: 'not_found', reason: 'Transaction not found.' };
+  if (transaction.status === 'Paid') return { status: 'paid', transaction };
+  if (transaction.status !== 'Pending') {
+    return { status: 'failed', reason: `Transaction is ${transaction.status}.`, transaction };
+  }
+
+  if (!valId) {
+    await failActivePayment(transaction, 'Failed', 'Missing gateway validation id');
+    return { status: 'failed', reason: 'Missing payment validation id.' };
+  }
+
+  const validation = await validateSslPayment(valId);
+  const gatewayStatus = String(validation?.status || '').toUpperCase();
+  const amountMatches = Math.abs(Number(validation?.amount) - Number(transaction.amount)) < 0.01;
+  const currencyMatches = String(validation?.currency || '').toUpperCase() === 'BDT';
+  const tranMatches = String(validation?.tran_id || '') === transaction.transactionId;
+
+  if (!['VALID', 'VALIDATED'].includes(gatewayStatus) || !amountMatches || !currencyMatches || !tranMatches) {
+    console.warn(
+      `[payment] Verification rejected for ${transaction.transactionId}: status=${gatewayStatus || 'unknown'}, amountMatch=${amountMatches}, currencyMatch=${currencyMatches}, tranMatch=${tranMatches}`,
+    );
+    await failActivePayment(transaction, 'Failed', 'SSLCommerz verification failed');
+    return { status: 'failed', reason: 'Payment verification failed.' };
+  }
+
+  const now = new Date();
+  // Atomic claim: only one callback/IPN can turn Pending into Paid.
+  const paidTransaction = await transactionsCol.findOneAndUpdate(
+    { _id: transaction._id, status: 'Pending' },
+    {
+      $set: {
+        status: 'Paid',
+        valId: String(validation.val_id || valId),
+        bankTranId: String(validation.bank_tran_id || ''),
+        cardType: String(validation.card_type || ''),
+        cardNo: maskCardNumber(validation.card_no),
+        storeAmount: Number(validation.store_amount) || transaction.amount,
+        gatewayStatus,
+        paidAt: now,
+        failureReason: '',
+        updatedAt: now,
+      },
+    },
+    { returnDocument: 'after' },
+  );
+
+  if (!paidTransaction) {
+    const latest = await transactionsCol.findOne({ _id: transaction._id });
+    if (latest?.status === 'Paid') return { status: 'paid', transaction: latest };
+    return { status: 'failed', reason: 'Payment is no longer pending.', transaction: latest };
+  }
+
+  // The booking must be Completed and not already Paid. This blocks payment before service
+  // completion and also prevents a duplicate successful payment.
+  const booking = await bookingsCol.findOneAndUpdate(
+    { _id: transaction.bookingId, status: 'Completed', paymentStatus: { $in: AWAITING_PAYMENT_STATUSES } },
+    { $set: { paymentStatus: 'Paid', paidAt: now, refundedAt: null, updatedAt: now } },
+    { returnDocument: 'after' },
+  );
+
+  if (!booking) {
+    // Extremely rare race (e.g. admin cancelled the booking while the gateway was completing).
+    // Keep an auditable record and release the payment lock for manual refund handling.
+    console.error(
+      `[payment] CRITICAL: transaction ${transaction.transactionId} was paid but booking ${safeId(transaction.bookingId)} was not eligible. Marking transaction Refunded for manual review.`,
+    );
+    await transactionsCol.updateOne(
+      { _id: transaction._id, status: 'Paid' },
+      {
+        $set: {
+          status: 'Refunded',
+          failureReason: 'Booking was not eligible when payment completed; refund required',
+          refundedAt: now,
+          updatedAt: now,
+        },
+        $unset: { activeKey: '' },
+      },
+    );
+    await bookingsCol.updateOne(
+      { _id: transaction.bookingId, paymentStatus: 'Pending' },
+      { $set: { paymentStatus: 'Failed', updatedAt: now } },
+    );
+    return { status: 'failed', reason: 'Booking is not eligible for payment.' };
+  }
+
+  const bookingIdText = safeId(booking._id);
+  await Promise.allSettled([
+    notify({
+      userId: booking.customerId,
+      type: 'payment_success',
+      title: 'Payment successful',
+      message: `Your payment of BDT ${Number(paidTransaction.amount).toLocaleString('en-US')} for booking ${booking.bookingCode} was verified successfully.`,
+      link: `/dashboard/customer/bookings/${bookingIdText}`,
+    }),
+    notify({
+      userId: booking.managerId,
+      type: 'payment_received',
+      title: 'Payment received',
+      message: `Payment of BDT ${Number(paidTransaction.amount).toLocaleString('en-US')} for booking ${booking.bookingCode} has been verified.`,
+      link: '/dashboard/manager/payments',
+    }),
+  ]);
+
+  const managerUser = await users.findOne({ _id: booking.managerId }, { projection: { email: 1, name: 1 } });
+  const amountText = Number(paidTransaction.amount).toLocaleString('en-US');
+  queueEmail({
+    to: booking.customerEmail,
+    subject: `Payment confirmed for booking ${booking.bookingCode} — CaterPro`,
+    text: `We received BDT ${amountText} for booking ${booking.bookingCode}. Transaction ID: ${paidTransaction.transactionId}. Thank you for choosing CaterPro.`,
+    html: emailLayout(
+      'Payment confirmed',
+      [
+        `Hello ${booking.customerName || 'there'},`,
+        `Your payment of BDT ${amountText} for booking ${booking.bookingCode} has been verified successfully.`,
+        `Transaction ID: ${paidTransaction.transactionId}`,
+        'Thank you for choosing CaterPro. We would love to hear your feedback — you can now leave a review from your booking details.',
+      ],
+      `/dashboard/customer/bookings/${bookingIdText}`,
+    ),
+  });
+  queueEmail({
+    to: managerUser?.email,
+    subject: `Payment received for booking ${booking.bookingCode} — CaterPro`,
+    text: `BDT ${amountText} has been paid and verified for booking ${booking.bookingCode}.`,
+    html: emailLayout(
+      'Customer payment received',
+      [
+        `Hello ${booking.managerBusinessName || managerUser?.name || 'Partner'},`,
+        `BDT ${amountText} has been paid and verified for booking ${booking.bookingCode}.`,
+        `Transaction ID: ${paidTransaction.transactionId}`,
+      ],
+      '/dashboard/manager/payments',
+    ),
+  });
+
+  return { status: 'paid', transaction: paidTransaction, booking };
+}
+
+app.post('/api/payments/initiate', paymentLimiter, requireAuth, requireRole(ROLES.CUSTOMER), async (req, res) => {
+  const body = parse(z.object({ bookingId: objectIdString }), req.body);
+  if (!PAYMENT_CONFIGURED) throw new ApiError(503, buildVerificationMissingMessage());
+
+  const bookingId = new ObjectId(body.bookingId);
+  const booking = await bookingsCol.findOne({ _id: bookingId, customerId: req.user.id });
+  if (!booking) throw new ApiError(404, 'Booking not found.');
+
+  // Payment is strictly pay-after-service: only Completed bookings can be paid.
+  if (booking.status !== 'Completed') {
+    throw new ApiError(
+      409,
+      'Payment becomes available only after the catering manager marks the event as Completed.',
+    );
+  }
+  if (booking.paymentStatus === 'Paid') throw new ApiError(409, 'This booking has already been paid.');
+  if (booking.paymentStatus === 'Refunded') {
+    throw new ApiError(409, 'This booking payment was refunded and cannot be paid again online.');
+  }
+
+  const now = new Date();
+  const activeTransaction = await transactionsCol.findOne({
+    bookingId,
+    status: { $in: ['Pending', 'Paid'] },
+  });
+
+  if (activeTransaction?.status === 'Paid') {
+    throw new ApiError(409, 'This booking has already been paid.');
+  }
+
+  if (activeTransaction?.status === 'Pending') {
+    const ageMs = Date.now() - new Date(activeTransaction.createdAt).getTime();
+    const hasUrl = Boolean(activeTransaction.gatewayRedirectUrl);
+    const maxAgeMs = (hasUrl ? PAYMENT_SESSION_MINUTES : 2) * 60 * 1000;
+
+    if (ageMs < maxAgeMs) {
+      if (!hasUrl) {
+        throw new ApiError(409, 'Your payment is already being initialized. Please try again in a moment.');
+      }
+      // Resume the existing, still-valid gateway session instead of double-charging.
+      await bookingsCol.updateOne(
+        { _id: bookingId, paymentStatus: { $ne: 'Paid' } },
+        { $set: { paymentStatus: 'Pending', updatedAt: now } },
+      );
+      return ok(res, {
+        transactionId: activeTransaction.transactionId,
+        bookingId: safeId(bookingId),
+        amount: activeTransaction.amount,
+        currency: 'BDT',
+        paymentUrl: activeTransaction.gatewayRedirectUrl,
+        reused: true,
+      });
+    }
+
+    await failActivePayment(activeTransaction, 'Failed', 'Payment session expired before completion');
+  }
+
+  const transactionId = makeTransactionId();
+  const transactionDoc = {
+    transactionId,
+    bookingId,
+    bookingCode: booking.bookingCode,
+    customerId: req.user.id,
+    customerName: booking.customerName,
+    customerEmail: booking.customerEmail,
+    managerId: booking.managerId,
+    managerBusinessName: booking.managerBusinessName,
+    amount: roundMoney(booking.totalAmount), // server-calculated amount only
+    currency: 'BDT',
+    paymentMethod: 'SSLCommerz',
+    provider: 'sslcommerz',
+    status: 'Pending',
+    activeKey: safeId(bookingId), // unique sparse index -> one Pending/Paid payment per booking
+    gatewaySessionKey: '',
+    gatewayRedirectUrl: '',
+    valId: '',
+    bankTranId: '',
+    cardType: '',
+    cardNo: '',
+    gatewayStatus: '',
+    failureReason: '',
+    refundReason: '',
+    refundReference: '',
+    refundedBy: '',
+    paidAt: null,
+    failedAt: null,
+    refundedAt: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  let insertedTransaction = null;
+  try {
+    const result = await transactionsCol.insertOne(transactionDoc);
+    insertedTransaction = { ...transactionDoc, _id: result.insertedId };
+  } catch (error) {
+    if (error?.code === 11000) {
+      const blocker = await transactionsCol.findOne({ bookingId, status: { $in: ['Pending', 'Paid'] } });
+      if (blocker?.status === 'Paid') throw new ApiError(409, 'This booking has already been paid.');
+      if (blocker?.gatewayRedirectUrl) {
+        return ok(res, {
+          transactionId: blocker.transactionId,
+          bookingId: safeId(bookingId),
+          amount: blocker.amount,
+          currency: 'BDT',
+          paymentUrl: blocker.gatewayRedirectUrl,
+          reused: true,
+        });
+      }
+      throw new ApiError(409, 'A payment for this booking is already being initialized. Please try again in a moment.');
+    }
+    throw error;
+  }
+
+  const lock = await bookingsCol.updateOne(
+    {
+      _id: bookingId,
+      customerId: req.user.id,
+      status: 'Completed',
+      paymentStatus: { $in: ['Unpaid', 'Failed', 'Pending'] },
+    },
+    { $set: { paymentStatus: 'Pending', updatedAt: now } },
+  );
+
+  if (!lock.matchedCount) {
+    await transactionsCol.updateOne(
+      { _id: insertedTransaction._id, status: 'Pending' },
+      {
+        $set: {
+          status: 'Failed',
+          failureReason: 'Booking was not eligible for payment',
+          failedAt: now,
+          updatedAt: now,
+        },
+        $unset: { activeKey: '' },
+      },
+    );
+    const latestBooking = await bookingsCol.findOne({ _id: bookingId });
+    if (latestBooking?.paymentStatus === 'Paid') throw new ApiError(409, 'This booking has already been paid.');
+    throw new ApiError(409, 'This booking is no longer eligible for payment.');
+  }
+
+  const successUrl = `${SERVER_URL}/api/payments/callback/success`;
+  const failUrl = `${SERVER_URL}/api/payments/callback/fail`;
+  const cancelUrl = `${SERVER_URL}/api/payments/callback/cancel`;
+  const ipnUrl = `${SERVER_URL}/api/payments/ipn`;
+
+  const form = new URLSearchParams({
+    store_id: SSL_STORE_ID,
+    store_passwd: SSL_STORE_PASSWORD,
+    total_amount: String(transactionDoc.amount),
+    currency: 'BDT',
+    tran_id: transactionId,
+    success_url: successUrl,
+    fail_url: failUrl,
+    cancel_url: cancelUrl,
+    ipn_url: ipnUrl,
+    cus_name: booking.customerName || 'CaterPro Customer',
+    cus_email: booking.customerEmail || 'customer@caterpro.local',
+    cus_add1: booking.eventLocation || 'Dhaka',
+    cus_city: 'Dhaka',
+    cus_country: 'Bangladesh',
+    cus_phone: booking.customerPhone || '01700000000',
+    shipping_method: 'NO',
+    product_name: `Catering Package: ${booking.packageSnapshot?.packageName || 'CaterPro'}`.slice(0, 250),
+    product_category: 'Catering Service',
+    product_profile: 'general',
+    num_of_item: '1',
+    value_a: safeId(bookingId),
+    value_b: transactionId,
+  });
+
+  let gatewayResponse = null;
+  try {
+    const response = await fetch(`${SSL_BASE_URL}/gwprocess/v4/api.php`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form.toString(),
+      signal: AbortSignal.timeout(20000),
+    });
+    const responseText = await response.text();
+    try {
+      gatewayResponse = JSON.parse(responseText);
+    } catch {
+      console.error('[payment] SSLCommerz init returned a non-JSON response (HTTP ' + response.status + ').');
+      throw new Error('Invalid gateway response');
+    }
+    if (!response.ok) throw new Error(`Gateway HTTP ${response.status}`);
+  } catch (error) {
+    console.error('[payment] SSLCommerz session init failed:', error.message);
+    await failActivePayment(insertedTransaction, 'Failed', 'Could not initialize payment session with SSLCommerz');
+    throw new ApiError(502, 'Could not start the payment session. Please try again in a moment.');
+  }
+
+  const paymentUrl = typeof gatewayResponse?.GatewayPageURL === 'string' ? gatewayResponse.GatewayPageURL : '';
+  // Official SSLCommerz endpoints always return HTTPS. Plain HTTP is accepted
+  // only when SSLCOMMERZ_BASE_URL itself points at an explicit HTTP test/mock gateway.
+  const paymentUrlIsSecure =
+    /^https:\/\//i.test(paymentUrl) || (SSL_BASE_URL.startsWith('http://') && /^http:\/\//i.test(paymentUrl));
+  if (gatewayResponse?.status !== 'SUCCESS' || !paymentUrlIsSecure) {
+    console.error('[payment] SSLCommerz rejected the session:', String(gatewayResponse?.failedreason || 'unknown reason').slice(0, 200));
+    await failActivePayment(insertedTransaction, 'Failed', 'SSLCommerz rejected the payment session');
+    throw new ApiError(502, 'The payment gateway could not start your payment session. Please try again.');
+  }
+
+  await transactionsCol.updateOne(
+    { _id: insertedTransaction._id, status: 'Pending' },
+    {
+      $set: {
+        gatewaySessionKey: String(gatewayResponse.sessionkey || ''),
+        gatewayRedirectUrl: paymentUrl,
+        updatedAt: new Date(),
+      },
+    },
+  );
+
+  return ok(
+    res,
+    {
+      transactionId,
+      bookingId: safeId(bookingId),
+      amount: transactionDoc.amount,
+      currency: 'BDT',
+      paymentUrl,
+      reused: false,
+    },
+    201,
+  );
+});
+
+async function handleGatewayBrowserCallback(kind, req, res) {
+  const data = req.body && typeof req.body === 'object' ? req.body : {};
+  const tranId = typeof data.tran_id === 'string' ? data.tran_id.trim() : '';
+  const failureBase = kind === 'cancel' ? PAYMENT_CANCEL_REDIRECT : PAYMENT_FAIL_REDIRECT;
+
+  if (!tranId) {
+    return res.redirect(302, appendQueryParams(PAYMENT_FAIL_REDIRECT, { status: 'invalid_callback' }));
+  }
+
+  const transaction = await transactionsCol.findOne({ transactionId: tranId });
+  if (!transaction) {
+    return res.redirect(302, appendQueryParams(PAYMENT_FAIL_REDIRECT, { status: 'invalid_transaction', transactionId: tranId }));
+  }
+
+  const baseParams = { bookingId: safeId(transaction.bookingId), transactionId: tranId };
+
+  if (transaction.status === 'Paid') {
+    return res.redirect(302, appendQueryParams(PAYMENT_SUCCESS_REDIRECT, { ...baseParams, status: 'paid' }));
+  }
+
+  if (kind === 'success') {
+    const valId = typeof data.val_id === 'string' ? data.val_id.trim() : '';
+    if (!valId) {
+      await failActivePayment(transaction, 'Failed', 'Missing gateway validation id');
+      return res.redirect(302, appendQueryParams(PAYMENT_FAIL_REDIRECT, { ...baseParams, status: 'failed' }));
+    }
+    try {
+      const result = await finalizePayment(tranId, valId);
+      if (result.status === 'paid') {
+        return res.redirect(302, appendQueryParams(PAYMENT_SUCCESS_REDIRECT, { ...baseParams, status: 'paid' }));
+      }
+      return res.redirect(302, appendQueryParams(PAYMENT_FAIL_REDIRECT, { ...baseParams, status: result.status || 'failed' }));
+    } catch (error) {
+      // Network/verification outage: keep the transaction Pending so IPN can validate it later.
+      console.error('[payment] Success callback verification error:', error.message);
+      return res.redirect(302, appendQueryParams(PAYMENT_FAIL_REDIRECT, { ...baseParams, status: 'verification_pending' }));
+    }
+  }
+
+  if (kind === 'cancel') {
+    await failActivePayment(transaction, 'Cancelled', 'Payment cancelled by customer at gateway');
+    return res.redirect(302, appendQueryParams(PAYMENT_CANCEL_REDIRECT, { ...baseParams, status: 'cancelled' }));
+  }
+
+  await failActivePayment(transaction, 'Failed', 'Payment failed at gateway');
+  return res.redirect(302, appendQueryParams(failureBase, { ...baseParams, status: 'failed' }));
+}
+
+app.post('/api/payments/callback/success', async (req, res) => {
+  await handleGatewayBrowserCallback('success', req, res);
+});
+
+app.post('/api/payments/callback/fail', async (req, res) => {
+  await handleGatewayBrowserCallback('fail', req, res);
+});
+
+app.post('/api/payments/callback/cancel', async (req, res) => {
+  await handleGatewayBrowserCallback('cancel', req, res);
+});
+
+app.post('/api/payments/ipn', async (req, res) => {
+  if (!PAYMENT_CONFIGURED) {
+    return res.status(503).json({ success: false, message: buildVerificationMissingMessage() });
+  }
+  const data = req.body && typeof req.body === 'object' ? req.body : {};
+  const tranId = typeof data.tran_id === 'string' ? data.tran_id.trim() : '';
+  const valId = typeof data.val_id === 'string' ? data.val_id.trim() : '';
+  if (!tranId || !valId) {
+    return res.status(400).json({ success: false, message: 'Invalid IPN payload.' });
+  }
+
+  try {
+    const transaction = await transactionsCol.findOne({ transactionId: tranId });
+    if (!transaction) return res.status(404).json({ success: false, message: 'Transaction not found.' });
+    const result = await finalizePayment(tranId, valId);
+    return res.status(200).json({ success: true, data: { status: result.status, transactionId: tranId } });
+  } catch (error) {
+    console.error('[payment] IPN processing error:', error.message);
+    return res.status(502).json({ success: false, message: 'IPN processing failed. Please retry.' });
+  }
+});
+
+/* ============================================================================
