@@ -341,3 +341,378 @@ function optionObjectId(value, field) {
 }
 
 /* ============================================================================
+ * 4. ZOD SCHEMAS & QUERY HELPERS
+ * ========================================================================== */
+
+const emptyToUndefined = (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value);
+
+const httpUrl = z
+  .string()
+  .trim()
+  .max(2048, 'URL is too long')
+  .refine((value) => {
+    try {
+      const parsed = new URL(value);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }, 'Must be a valid http(s) URL');
+
+const optionalUrl = z.preprocess(emptyToUndefined, httpUrl.optional());
+
+const objectIdString = z
+  .string()
+  .trim()
+  .regex(/^[a-f\d]{24}$/i, 'Invalid id');
+
+const optionalQueryString = (max = 100) =>
+  z.preprocess(emptyToUndefined, z.string().trim().max(max).optional());
+
+const optionalQueryNumber = (schema) =>
+  z.preprocess((value) => (value === '' || value === null || value === undefined ? undefined : value), schema.optional());
+
+const pageSchema = z.preprocess(emptyToUndefined, z.coerce.number().int().min(1).max(100000).default(1));
+const limitSchema = (fallback = 12, max = 50) =>
+  z.preprocess(emptyToUndefined, z.coerce.number().int().min(1).max(max).default(fallback));
+
+const eventDateString = z
+  .string()
+  .trim()
+  .min(8, 'Event date is required')
+  .max(40, 'Event date is invalid')
+  .refine((value) => !Number.isNaN(Date.parse(value)), 'Event date is invalid')
+  .refine((value) => {
+    const date = new Date(value);
+    const today = new Date();
+    today.setUTCHours(0, 0, 0, 0);
+    return date.getTime() >= today.getTime();
+  }, 'Event date cannot be in the past')
+  .refine((value) => {
+    const date = new Date(value);
+    const maxDate = new Date();
+    maxDate.setUTCFullYear(maxDate.getUTCFullYear() + 5);
+    return date.getTime() <= maxDate.getTime();
+  }, 'Event date cannot be more than 5 years in the future');
+
+const optionalDateQuery = z.preprocess(
+  emptyToUndefined,
+  z
+    .string()
+    .trim()
+    .refine((value) => !Number.isNaN(Date.parse(value)), 'Invalid date filter')
+    .optional(),
+);
+
+const menuItemSchema = z.object({
+  name: z.string().trim().min(2, 'Menu item name is too short').max(100, 'Menu item name is too long'),
+  description: z.string().trim().min(2, 'Menu item description is too short').max(400, 'Menu item description is too long'),
+  category: z.enum(MENU_CATEGORIES, { message: `Menu category must be one of: ${MENU_CATEGORIES.join(', ')}` }),
+  image: optionalUrl,
+});
+
+const menuItemsSchema = z
+  .array(menuItemSchema)
+  .min(1, 'At least one menu item is required')
+  .max(50, 'A package can contain at most 50 menu items');
+
+const packageBaseSchema = z.object({
+  name: z.string().trim().min(3, 'Package name must be at least 3 characters').max(120, 'Package name is too long'),
+  description: z.string().trim().min(10, 'Description must be at least 10 characters').max(2000, 'Description is too long'),
+  categoryId: objectIdString,
+  image: httpUrl,
+  images: z.array(httpUrl).max(6, 'You can add at most 6 gallery images').optional(),
+  pricePerPerson: z.coerce.number().finite().positive('Price per person must be greater than 0').max(1000000, 'Price per person is too high'),
+  minGuests: z.coerce.number().int('Minimum guests must be a whole number').min(1, 'Minimum guests must be at least 1').max(100000, 'Minimum guests is too high'),
+  menuItems: menuItemsSchema,
+  additionalInfo: z.string().trim().max(1000, 'Additional information is too long').optional(),
+  isPublished: z.boolean().optional(),
+  isFeatured: z.boolean().optional(),
+});
+
+const packageCreateSchema = packageBaseSchema.extend({
+  additionalInfo: z.string().trim().max(1000).optional().default(''),
+  isPublished: z.boolean().optional().default(true),
+  isFeatured: z.boolean().optional().default(false),
+});
+
+// Exclude menuItems minimum for PATCH (partial update).
+const packageUpdateSchema = z.object({
+  name: packageBaseSchema.shape.name.optional(),
+  description: packageBaseSchema.shape.description.optional(),
+  categoryId: objectIdString.optional(),
+  image: httpUrl.optional(),
+  images: z.array(httpUrl).max(6).optional(),
+  pricePerPerson: packageBaseSchema.shape.pricePerPerson.optional(),
+  minGuests: packageBaseSchema.shape.minGuests.optional(),
+  menuItems: menuItemsSchema.optional(),
+  additionalInfo: z.string().trim().max(1000).optional(),
+  isPublished: z.boolean().optional(),
+  isFeatured: z.boolean().optional(),
+});
+
+const packageVisibilitySchema = z.object({ isPublished: z.boolean() });
+
+const bookingCreateSchema = z.object({
+  packageId: objectIdString,
+  eventType: z.string().trim().min(2, 'Event type is required').max(60, 'Event type is too long'),
+  eventDate: eventDateString,
+  eventLocation: z.string().trim().min(5, 'Event location must be at least 5 characters').max(300, 'Event location is too long'),
+  guestCount: z.coerce.number().int('Guest count must be a whole number').min(1, 'Guest count must be at least 1').max(100000, 'Guest count is too high'),
+  specialInstructions: z.string().trim().max(1000, 'Special instructions are too long').optional().default(''),
+  contactPhone: z
+    .string()
+    .trim()
+    .max(30)
+    .refine((value) => value === '' || /^[0-9+\-\s()]{6,30}$/.test(value), 'Contact phone number is invalid')
+    .optional()
+    .default(''),
+});
+
+const bookingListQuerySchema = z.object({
+  search: optionalQueryString(100),
+  status: z.preprocess(emptyToUndefined, z.enum([...BOOKING_STATUSES, 'all']).optional()),
+  paymentStatus: z.preprocess(emptyToUndefined, z.enum([...PAYMENT_STATUSES, 'all']).optional()),
+  sort: z.preprocess(emptyToUndefined, z.enum(BOOKING_SORTS).default('newest')),
+  page: pageSchema,
+  limit: limitSchema(10, 50),
+});
+
+const managerBookingListQuerySchema = bookingListQuerySchema;
+const customerBookingListQuerySchema = bookingListQuerySchema;
+
+const rejectBookingSchema = z.object({
+  reason: z.string().trim().max(500, 'Reason is too long').optional().default(''),
+});
+
+const progressBookingSchema = z.object({
+  status: z.enum(['Preparation', 'In Progress', 'Completed']),
+});
+
+const cancelBookingSchema = z.object({
+  reason: z.string().trim().min(3, 'A reason is required').max(500, 'Reason is too long'),
+});
+
+const reviewCreateSchema = z.object({
+  rating: z.coerce.number().int('Rating must be a whole number').min(1).max(5),
+  comment: z.string().trim().min(2, 'Review comment is too short').max(1000, 'Review comment is too long'),
+});
+
+const reportCreateSchema = z.object({
+  reason: z.string().trim().min(3, 'Reason is required').max(150, 'Reason is too long'),
+  details: z.string().trim().min(5, 'Please provide more details').max(1500, 'Details are too long'),
+});
+
+const partnerApplicationSchema = z.object({
+  businessName: z.string().trim().min(2, 'Business name is required').max(120),
+  description: z.string().trim().min(10, 'Description must be at least 10 characters').max(1500),
+  contactNumber: z.string().trim().regex(/^[0-9+\-\s()]{6,30}$/, 'Contact number is invalid'),
+  address: z.string().trim().min(5, 'Address is required').max(300),
+  businessImage: optionalUrl,
+});
+
+const profileUpdateSchema = z.object({
+  name: z.string().trim().min(2, 'Name is too short').max(80, 'Name is too long').optional(),
+  image: optionalUrl,
+  phone: z.string().trim().max(30).refine((value) => value === '' || /^[0-9+\-\s()]{6,30}$/.test(value), 'Phone number is invalid').optional(),
+  address: z.string().trim().max(300, 'Address is too long').optional(),
+});
+
+const managerProfileUpdateSchema = z.object({
+  businessName: z.string().trim().min(2, 'Business name is too short').max(120, 'Business name is too long').optional(),
+  description: z.string().trim().max(1500, 'Description is too long').optional(),
+  contactNumber: z.string().trim().min(6, 'Contact number is too short').max(30, 'Contact number is too long').optional(),
+  address: z.string().trim().min(5, 'Address is too short').max(300, 'Address is too long').optional(),
+  businessImage: optionalUrl,
+  // Optional personal fields so the manager profile page can save everything in one call.
+  name: z.string().trim().min(2, 'Name is too short').max(80, 'Name is too long').optional(),
+  image: optionalUrl,
+  phone: z.string().trim().max(30).refine((value) => value === '' || /^[0-9+\-\s()]{6,30}$/.test(value), 'Phone number is invalid').optional(),
+});
+
+const categoryCreateSchema = z.object({
+  name: z.string().trim().min(2, 'Category name is too short').max(60, 'Category name is too long'),
+  description: z.string().trim().min(5, 'Description must be at least 5 characters').max(500, 'Description is too long'),
+  image: optionalUrl,
+  icon: z.string().trim().max(50, 'Icon is too long').optional().default(''),
+  isActive: z.boolean().optional().default(true),
+  order: z.coerce.number().int().min(0).max(999).optional().default(0),
+});
+
+const categoryUpdateSchema = z.object({
+  name: z.string().trim().min(2).max(60).optional(),
+  description: z.string().trim().min(5).max(500).optional(),
+  image: optionalUrl,
+  icon: z.string().trim().max(50).optional(),
+  isActive: z.boolean().optional(),
+  order: z.coerce.number().int().min(0).max(999).optional(),
+});
+
+const adminCreateManagerSchema = z.object({
+  name: z.string().trim().min(2, 'Name is too short').max(80, 'Name is too long'),
+  email: z.string().trim().toLowerCase().email('A valid email is required').max(200),
+  password: z.string().min(8, 'Password must be at least 8 characters').max(128, 'Password is too long'),
+  businessName: z.string().trim().min(2, 'Business name is too short').max(120, 'Business name is too long'),
+  description: z.string().trim().max(1500).optional().default(''),
+  contactNumber: z.string().trim().regex(/^[0-9+\-\s()]{6,30}$/, 'Contact number is invalid'),
+  address: z.string().trim().max(300).optional().default(''),
+  businessImage: optionalUrl,
+}).superRefine((data, ctx) => {
+  if (!isStrongPassword(data.password)) {
+    ctx.addIssue({ code: 'custom', path: ['password'], message: PASSWORD_POLICY_MESSAGE });
+  }
+});
+
+const roleChangeSchema = z.object({ role: z.enum(ALL_ROLES, { message: 'Role must be customer, manager, or admin' }) });
+
+const managerStatusSchema = z.object({ status: z.enum(['active', 'inactive']) });
+
+const managerAdminUpdateSchema = z.object({
+  businessName: z.string().trim().min(2).max(120).optional(),
+  description: z.string().trim().max(1500).optional(),
+  contactNumber: z.string().trim().regex(/^[0-9+\-\s()]{6,30}$/, 'Contact number is invalid').optional(),
+  address: z.string().trim().max(300).optional(),
+  businessImage: optionalUrl,
+});
+
+const reviewDecisionSchema = z.object({
+  status: z.enum(['Approved', 'Rejected']),
+  adminNote: z.string().trim().max(500).optional().default(''),
+});
+
+const reportUpdateSchema = z.object({
+  status: z.enum(['Resolved', 'Dismissed']),
+  adminNote: z.string().trim().min(2, 'Admin note is required').max(1000),
+});
+
+const refundSchema = z.object({
+  reason: z.string().trim().min(3, 'Refund reason is required').max(500),
+  gatewayReference: z.string().trim().max(120).optional().default(''),
+});
+
+// Public package list (Challenge 1: DB-level search + filter + sort + pagination).
+const publicPackageQuerySchema = z.object({
+  search: optionalQueryString(100),
+  category: optionalQueryString(100),
+  minPrice: optionalQueryNumber(z.coerce.number().finite().min(0, 'Minimum price cannot be negative').max(1000000)),
+  maxPrice: optionalQueryNumber(z.coerce.number().finite().min(0, 'Maximum price cannot be negative').max(1000000)),
+  guests: optionalQueryNumber(z.coerce.number().int().min(1).max(100000)),
+  sort: z.preprocess(emptyToUndefined, z.enum(PACKAGE_SORTS).default('newest')),
+  page: pageSchema,
+  limit: limitSchema(12, 50),
+});
+
+const adminPackageQuerySchema = z.object({
+  search: optionalQueryString(100),
+  category: optionalQueryString(100),
+  managerId: optionalQueryString(80),
+  isPublished: z.preprocess(emptyToUndefined, z.enum(['true', 'false']).optional()),
+  includeDeleted: z.preprocess(emptyToUndefined, z.enum(['true', 'false']).optional()),
+  sort: z.preprocess(emptyToUndefined, z.enum(PACKAGE_SORTS).default('newest')),
+  page: pageSchema,
+  limit: limitSchema(10, 50),
+});
+
+const managerPackageQuerySchema = z.object({
+  search: optionalQueryString(100),
+  category: optionalQueryString(80),
+  isPublished: z.preprocess(emptyToUndefined, z.enum(['true', 'false']).optional()),
+  sort: z.preprocess(emptyToUndefined, z.enum(PACKAGE_SORTS).default('newest')),
+  page: pageSchema,
+  limit: limitSchema(10, 50),
+});
+
+const eventsQuerySchema = z.object({
+  phase: z.preprocess(emptyToUndefined, z.enum(['upcoming', 'ongoing', 'completed', 'all']).default('all')),
+  search: optionalQueryString(100),
+  sort: z.preprocess(emptyToUndefined, z.enum(['event_date_asc', 'event_date_desc', 'newest']).optional()),
+  page: pageSchema,
+  limit: limitSchema(10, 50),
+});
+
+const calendarQuerySchema = z.object({
+  from: optionalDateQuery,
+  to: optionalDateQuery,
+});
+
+const paymentListQuerySchema = z.object({
+  status: z.preprocess(emptyToUndefined, z.enum([...TRANSACTION_STATUSES, 'all']).optional()),
+  search: optionalQueryString(100),
+  sort: z.preprocess(emptyToUndefined, z.enum(TRANSACTION_SORTS).default('newest')),
+  page: pageSchema,
+  limit: limitSchema(10, 50),
+});
+
+const adminTransactionQuerySchema = paymentListQuerySchema.extend({
+  managerId: optionalQueryString(80),
+  customerId: optionalQueryString(80),
+  from: optionalDateQuery,
+  to: optionalDateQuery,
+});
+
+const adminBookingQuerySchema = z.object({
+  search: optionalQueryString(100),
+  status: z.preprocess(emptyToUndefined, z.enum([...BOOKING_STATUSES, 'all']).optional()),
+  paymentStatus: z.preprocess(emptyToUndefined, z.enum([...PAYMENT_STATUSES, 'all']).optional()),
+  managerId: optionalQueryString(80),
+  eventDateFrom: optionalDateQuery,
+  eventDateTo: optionalDateQuery,
+  sort: z.preprocess(emptyToUndefined, z.enum(BOOKING_SORTS).default('newest')),
+  page: pageSchema,
+  limit: limitSchema(10, 50),
+});
+
+const adminCustomerQuerySchema = z.object({
+  search: optionalQueryString(100),
+  page: pageSchema,
+  limit: limitSchema(10, 50),
+});
+
+const adminManagerQuerySchema = z.object({
+  search: optionalQueryString(100),
+  status: z.preprocess(emptyToUndefined, z.enum(['active', 'inactive', 'all']).default('all')),
+  page: pageSchema,
+  limit: limitSchema(10, 50),
+});
+
+const adminCategoryQuerySchema = z.object({
+  search: optionalQueryString(100),
+  page: pageSchema,
+  limit: limitSchema(50, 100),
+});
+
+const paginationQuerySchema = z.object({
+  page: pageSchema,
+  limit: limitSchema(10, 50),
+});
+
+const idParamSchema = z.object({ id: objectIdString });
+const paginationOnly = (req) => {
+  const q = parse(paginationQuerySchema, req.query);
+  return { page: q.page, limit: q.limit, skip: (q.page - 1) * q.limit };
+};
+
+function sortToMongo(sort) {
+  switch (sort) {
+    case 'price_asc':
+      return { pricePerPerson: 1, createdAt: -1 };
+    case 'price_desc':
+      return { pricePerPerson: -1, createdAt: -1 };
+    case 'name_asc':
+      return { name: 1 };
+    case 'oldest':
+      return { createdAt: 1 };
+    case 'event_date_asc':
+      return { eventDate: 1, createdAt: 1 };
+    case 'event_date_desc':
+      return { eventDate: -1, createdAt: -1 };
+    case 'amount_desc':
+      return { totalAmount: -1, createdAt: -1 };
+    case 'amount_asc':
+      return { amount: 1, createdAt: -1 };
+    default:
+      return { createdAt: -1 };
+  }
+}
+
+/* ============================================================================
