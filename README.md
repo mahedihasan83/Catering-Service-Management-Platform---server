@@ -70,6 +70,8 @@ catering-service-management-platform - server/
 - Featured packages endpoint (featured first, then latest published packages).
 - Public category list with live package counts.
 - Package reviews and platform-wide testimonials from genuine customers.
+- Contact Us form (`POST /api/contact`) — public, stored for the admin with an in-app notification and optional email.
+- Newsletter subscription (`POST /api/newsletter/subscribe`) for the footer — idempotent, admin-listable.
 - Draft, unpublished, manager-deactivated and soft-deleted packages are never exposed publicly.
 - Public AI assistant endpoint (`POST /api/ai/chat`).
 
@@ -107,6 +109,8 @@ catering-service-management-platform - server/
 - Transactions: list/search/filter, detail and **refund** a `Paid` transaction (records `Refunded` on transaction + booking, sends notifications, blocks re-payment).
 - Partner (manager) applications: list, approve (promotes applicant to manager and creates/activates profile) or reject with admin note.
 - Booking issue reports: list/filter, resolve or dismiss with an admin note; notifies reporter and owning manager.
+- Contact messages: list/filter (`New` / `Read` / `all`) with unread counts and mark-as-read.
+- Newsletter subscribers: list with pagination.
 - In-app notifications are written for key actions (booking submitted/accepted/rejected/cancelled, payment paid/failed/refunded, reviews, reports, application decisions, manager status, role changes).
 
 ### Platform extras
@@ -181,6 +185,8 @@ Error:
 | `notifications` | In-app notifications per user |
 | `managerApplications` | Partner applications from customers |
 | `bookingReports` | Issue reports raised on bookings |
+| `contactMessages` | Contact Us submissions (`New` / `Read`) |
+| `newsletterSubscribers` | Footer newsletter emails (unique per subscriber) |
 
 Seed data created automatically on first startup:
 - Five default categories: Wedding Catering, Birthday Catering, Corporate Catering, Outdoor Catering, Family Event Catering.
@@ -242,6 +248,8 @@ Base prefix: `/api`. Authenticated endpoints require `Authorization: Bearer <JWT
 | `GET` | `/api/packages/:id/reviews` | Public | Paginated public reviews for the package |
 | `GET` | `/api/testimonials` | Public | Latest positive reviews/testimonials; `limit` |
 | `POST` | `/api/ai/chat` | Public (rate-limited) | Grounded Gemini assistant; body `{ message, history?, eventType?, guestCount?, budget?, preferences? }` |
+| `POST` | `/api/contact` | Public (rate-limited) | Contact Us message `{ name, email, subject?, message }`; stored for the admin, notifies admins |
+| `POST` | `/api/newsletter/subscribe` | Public (rate-limited) | `{ email }`; idempotent footer newsletter subscription |
 | `GET` | `/uploads/:file` | Public | Locally stored uploaded images (when Cloudinary is not configured) |
 
 ### Shared authenticated endpoints
@@ -338,6 +346,9 @@ Base prefix: `/api`. Authenticated endpoints require `Authorization: Bearer <JWT
 | `PATCH` | `/api/admin/manager-applications/:id/reject` | Reject application, `{ adminNote? }` |
 | `GET` | `/api/admin/reports` | Booking issue reports; `status`, `search`, `page`, `limit` |
 | `PATCH` | `/api/admin/reports/:id` | Update report `{ status: "Resolved" | "Dismissed", adminNote }` |
+| `GET` | `/api/admin/contact-messages` | Contact Us messages; `status` (`New`, `Read`, `all`), `page`, `limit`; `meta.counts` has unread totals |
+| `PATCH` | `/api/admin/contact-messages/:id` | Mark a message `{ status: "New" | "Read" }` |
+| `GET` | `/api/admin/newsletter` | Newsletter subscribers; `page`, `limit` |
 
 Sorting values:
 - Packages: `newest`, `price_asc`, `price_desc`, `name_asc`

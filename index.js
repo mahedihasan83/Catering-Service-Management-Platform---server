@@ -215,6 +215,8 @@ const wishlistsCol = db.collection('wishlists');
 const notificationsCol = db.collection('notifications');
 const applicationsCol = db.collection('managerApplications');
 const reportsCol = db.collection('bookingReports');
+const contactMessagesCol = db.collection('contactMessages');
+const newsletterSubscribersCol = db.collection('newsletterSubscribers');
 
 /* ============================================================================
  * 3. CONSTANTS, ERRORS & SMALL UTILITIES
@@ -528,6 +530,19 @@ const partnerApplicationSchema = z.object({
   businessImage: optionalUrl,
 });
 
+// Public Contact Us form (no account required).
+const contactMessageSchema = z.object({
+  name: z.string().trim().min(2, 'Name is too short').max(80, 'Name is too long'),
+  email: z.string().trim().toLowerCase().email('A valid email is required').max(200),
+  subject: z.string().trim().min(3, 'Subject is too short').max(120, 'Subject is too long').optional().default(''),
+  message: z.string().trim().min(10, 'Message must be at least 10 characters').max(2000, 'Message is too long'),
+});
+
+// Footer newsletter subscription (UI-only requirement, stored for the admin).
+const newsletterSubscribeSchema = z.object({
+  email: z.string().trim().toLowerCase().email('A valid email is required').max(200),
+});
+
 const profileUpdateSchema = z.object({
   name: z.string().trim().min(2, 'Name is too short').max(80, 'Name is too long').optional(),
   image: optionalUrl,
@@ -776,6 +791,23 @@ const auth = betterAuth({
     defaultCookieAttributes: APP_IS_HTTPS
       ? { httpOnly: true, secure: true, sameSite: 'none', path: '/' }
       : { httpOnly: true, secure: false, sameSite: 'lax', path: '/' },
+    // Behind Render/Railway/Nginx the client IP only exists in forwarded headers.
+    // Without this, BetterAuth's built-in rate limiter cannot resolve an IP and
+    // falls back to ONE shared bucket for every visitor (3 sign-ins / 10s for the
+    // whole platform), which would randomly 429 real logins in production.
+    ipAddress: {
+      ipAddressHeaders: ['x-forwarded-for', 'x-real-ip', 'cf-connecting-ip', 'true-client-ip'],
+      trustedProxies: [
+        '127.0.0.1',
+        '::1',
+        '10.0.0.0/8',
+        '172.16.0.0/12',
+        '192.168.0.0/16',
+        '169.254.0.0/16',
+        'fc00::/7',
+        'fe80::/10',
+      ],
+    },
     // BetterAuth's MongoDB adapter stores ids as ObjectId by default. Providing a
     // string id generator makes every BetterAuth id (user._id, session.userId,
     // account.userId ...) a plain 32-char hex string, so the rest of this API can
@@ -1994,6 +2026,110 @@ app.post('/api/partner-applications', formLimiter, requireAuth, requireRole(ROLE
 app.get('/api/partner-applications/me', requireAuth, async (req, res) => {
   const doc = await applicationsCol.findOne({ applicantId: req.user.id }, { sort: { createdAt: -1 } });
   return ok(res, doc ? serializeApplication(doc) : null);
+});
+
+/* ------------------------- Public: Contact & Newsletter ------------------ */
+
+// Contact Us form. Public so visitors without an account can reach the team;
+// the message is stored for the admin and an in-app notification is raised.
+app.post('/api/contact', formLimiter, async (req, res) => {
+  const body = parse(contactMessageSchema, req.body);
+
+  const now = new Date();
+  const doc = {
+    name: body.name,
+    email: body.email,
+    subject: body.subject || 'Contact form enquiry',
+    message: body.message,
+    status: 'New',
+    source: 'contact-form',
+    userId: null,
+    readAt: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  // Logged-in visitors get their message linked to their account (optional).
+  try {
+    const header = req.headers.authorization;
+    if (typeof header === 'string' && /^Bearer\s+\S+$/i.test(header.trim())) {
+      const user = await resolveUserFromRequest(req);
+      doc.userId = user.id;
+    }
+  } catch {
+    // Anonymous contact submissions are perfectly valid.
+  }
+
+  const result = await contactMessagesCol.insertOne(doc);
+
+  await notifyAdmins({
+    type: 'contact_message',
+    title: 'New contact message',
+    message: `${body.name} sent a message: ${String(doc.subject).slice(0, 80)}`,
+    link: '/dashboard/admin/messages',
+  });
+  queueEmail({
+    to: ADMIN_EMAIL || undefined,
+    subject: `CaterPro contact: ${doc.subject}`,
+    text: `From: ${body.name} <${body.email}>\n\n${body.message}`,
+    html: emailLayout(
+      'New contact message',
+      [
+        `<strong>${escapeHtml(body.name)}</strong> &lt;${escapeHtml(body.email)}&gt;`,
+        `<strong>Subject:</strong> ${escapeHtml(doc.subject)}`,
+        escapeHtml(body.message).replace(/\n/g, '<br/>'),
+      ],
+      '/dashboard/admin/messages',
+    ),
+  });
+
+  return ok(
+    res,
+    {
+      id: safeId(result.insertedId),
+      name: doc.name,
+      email: doc.email,
+      subject: doc.subject,
+      status: doc.status,
+      createdAt: doc.createdAt,
+    },
+    201,
+  );
+});
+
+// Newsletter subscription (footer). Idempotent: re-submitting is not an error.
+app.post('/api/newsletter/subscribe', formLimiter, async (req, res) => {
+  const body = parse(newsletterSubscribeSchema, req.body);
+
+  const existing = await newsletterSubscribersCol.findOne({ email: body.email });
+  if (existing) {
+    if (existing.status !== 'subscribed') {
+      await newsletterSubscribersCol.updateOne(
+        { _id: existing._id },
+        { $set: { status: 'subscribed', unsubscribedAt: null, updatedAt: new Date() } },
+      );
+    }
+    return ok(res, { email: body.email, status: 'subscribed', alreadySubscribed: true });
+  }
+
+  const now = new Date();
+  try {
+    await newsletterSubscribersCol.insertOne({
+      email: body.email,
+      status: 'subscribed',
+      source: 'footer',
+      userId: null,
+      subscribedAt: now,
+      unsubscribedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+  } catch (error) {
+    if (error?.code !== 11000) throw error;
+    return ok(res, { email: body.email, status: 'subscribed', alreadySubscribed: true });
+  }
+
+  return ok(res, { email: body.email, status: 'subscribed', alreadySubscribed: false }, 201);
 });
 
 /* ============================================================================
@@ -5585,6 +5721,94 @@ app.patch('/api/admin/manager-applications/:id/reject', formLimiter, requireAuth
   return ok(res, serializeApplication(updated));
 });
 
+/* ----------------------- Admin: Contact & Newsletter -------------------- */
+
+const contactStatusSchema = z.object({
+  status: z.preprocess(emptyToUndefined, z.enum(['New', 'Read', 'all']).default('all')),
+  page: pageSchema,
+  limit: limitSchema(10, 50),
+});
+
+const contactUpdateSchema = z.object({ status: z.enum(['New', 'Read']) });
+
+app.get('/api/admin/contact-messages', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const q = parse(contactStatusSchema, req.query);
+  const filter = q.status === 'all' ? {} : { status: q.status };
+  const skip = (q.page - 1) * q.limit;
+
+  const [docs, total, statusRows] = await Promise.all([
+    contactMessagesCol.find(filter).sort({ createdAt: -1 }).skip(skip).limit(q.limit).toArray(),
+    contactMessagesCol.countDocuments(filter),
+    contactMessagesCol.aggregate([{ $group: { _id: '$status', count: { $sum: 1 } } }]).toArray(),
+  ]);
+
+  const counts = { New: 0, Read: 0 };
+  for (const row of statusRows) if (row._id in counts) counts[row._id] = row.count;
+
+  const data = docs.map((doc) => ({
+    id: safeId(doc._id),
+    name: doc.name || '',
+    email: doc.email || '',
+    subject: doc.subject || '',
+    message: doc.message || '',
+    status: doc.status || 'New',
+    source: doc.source || 'contact-form',
+    readAt: doc.readAt || null,
+    createdAt: doc.createdAt || null,
+  }));
+
+  return ok(res, data, 200, { ...paginationMeta(total, q.page, q.limit), counts });
+});
+
+app.patch('/api/admin/contact-messages/:id', formLimiter, requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const body = parse(contactUpdateSchema, req.body);
+
+  const now = new Date();
+  const updated = await contactMessagesCol.findOneAndUpdate(
+    { _id: new ObjectId(id) },
+    {
+      $set: {
+        status: body.status,
+        readAt: body.status === 'Read' ? now : null,
+        updatedAt: now,
+      },
+    },
+    { returnDocument: 'after' },
+  );
+  if (!updated) throw new ApiError(404, 'Contact message not found.');
+
+  return ok(res, {
+    id: safeId(updated._id),
+    status: updated.status,
+    readAt: updated.readAt || null,
+    updatedAt: updated.updatedAt || null,
+  });
+});
+
+app.get('/api/admin/newsletter', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const q = parse(paginationQuerySchema, req.query);
+  const skip = (q.page - 1) * q.limit;
+  const [docs, total] = await Promise.all([
+    newsletterSubscribersCol
+      .find({})
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(q.limit)
+      .toArray(),
+    newsletterSubscribersCol.countDocuments({}),
+  ]);
+  const data = docs.map((doc) => ({
+    id: safeId(doc._id),
+    email: doc.email || '',
+    status: doc.status || 'subscribed',
+    source: doc.source || 'footer',
+    subscribedAt: doc.subscribedAt || doc.createdAt || null,
+    createdAt: doc.createdAt || null,
+  }));
+  return ok(res, data, 200, paginationMeta(total, q.page, q.limit));
+});
+
 /* ----------------------- Admin: Reported Booking Issues ------------------- */
 
 app.get('/api/admin/reports', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
@@ -5734,6 +5958,12 @@ async function ensureIndexes() {
     reportsCol.createIndex({ bookingId: 1, status: 1 }, { name: 'reports_booking_status_idx' }),
     reportsCol.createIndex({ reportedBy: 1, status: 1 }, { name: 'reports_reporter_status_idx' }),
     reportsCol.createIndex({ status: 1, createdAt: -1 }, { name: 'reports_status_created_idx' }),
+
+    contactMessagesCol.createIndex({ status: 1, createdAt: -1 }, { name: 'contact_status_created_idx' }),
+    contactMessagesCol.createIndex({ email: 1, createdAt: -1 }, { name: 'contact_email_created_idx' }),
+
+    newsletterSubscribersCol.createIndex({ email: 1 }, { unique: true, name: 'newsletter_email_unique' }),
+    newsletterSubscribersCol.createIndex({ status: 1, createdAt: -1 }, { name: 'newsletter_status_created_idx' }),
   ]);
 }
 
