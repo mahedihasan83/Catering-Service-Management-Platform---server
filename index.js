@@ -826,8 +826,11 @@ const auth = betterAuth({
   },
   hooks: {
     before: createAuthMiddleware(async (ctx) => {
-      if (ctx.path === '/sign-up/email') {
-        const password = ctx.body?.password;
+      // Enforce the same strength policy on every path that sets a password, so a
+      // weak reset/change password cannot bypass the sign-up policy.
+      if (['/sign-up/email', '/reset-password', '/change-password', '/set-password'].includes(ctx.path)) {
+        // sign-up uses `password`; reset/change/set use `newPassword`.
+        const password = ctx.body?.password ?? ctx.body?.newPassword;
         if (typeof password !== 'string' || !isStrongPassword(password)) {
           throw new BetterAuthAPIError('BAD_REQUEST', { message: PASSWORD_POLICY_MESSAGE });
         }
@@ -1017,7 +1020,9 @@ function serializePackage(doc, { category = null, manager = null, rating = null,
     if (managerMode === 'full' || managerMode === 'admin') {
       data.manager.description = manager.description || '';
       data.manager.contactNumber = manager.contactNumber || '';
-      data.manager.address = manager.address || '';
+      // The manager's address often IS their home address (it is seeded from the
+      // personal profile), so it is only exposed to admins — never publicly.
+      if (managerMode === 'admin') data.manager.address = manager.address || '';
     }
     if (managerMode === 'admin') data.manager.status = manager.status || 'inactive';
   }
@@ -1147,7 +1152,9 @@ function makeBookingCode() {
 }
 
 function makeTransactionId() {
-  return `TXN-${Date.now()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  // 64 bits of randomness: the id is referenced by public gateway callbacks, so
+  // it must not be guessable from a timestamp alone.
+  return `TXN-${Date.now()}-${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
 }
 
 function maskCardNumber(value) {
@@ -1359,6 +1366,15 @@ const paymentLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 30,
   handler: rateLimitHandler('Too many payment attempts. Please try again later.'),
+});
+
+// Public gateway callbacks/IPN: they must stay reachable for SSLCommerz, but are
+// rate limited so nobody can hammer the validator API through this server.
+const gatewayCallbackLimiter = rateLimit({
+  ...limiterOptions,
+  windowMs: 15 * 60 * 1000,
+  limit: 120,
+  handler: rateLimitHandler('Too many payment callbacks. Please try again later.'),
 });
 
 const formLimiter = rateLimit({
@@ -1842,6 +1858,37 @@ const MIME_EXTENSION = {
   'image/gif': '.gif',
 };
 
+// The declared MIME type comes from the client and can be spoofed, so the file
+// content itself is checked against real image signatures before anything is stored.
+function detectImageType(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 12) return null;
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg';
+  if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) return 'image/png';
+  if (buffer.toString('ascii', 0, 4) === 'GIF8') return 'image/gif';
+  if (buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  return null;
+}
+
+// Best-effort per-account daily upload cap so one account cannot fill the disk
+// with the local ./uploads fallback (Cloudinary deployments are unaffected).
+const UPLOAD_DAILY_LIMIT = 50;
+const uploadQuota = new Map();
+
+function consumeUploadQuota(userId) {
+  const today = new Date().toISOString().slice(0, 10);
+  const entry = uploadQuota.get(userId);
+  if (!entry || entry.date !== today) {
+    if (uploadQuota.size > 5000) {
+      for (const [key, value] of uploadQuota) if (value.date !== today) uploadQuota.delete(key);
+    }
+    uploadQuota.set(userId, { date: today, count: 1 });
+    return true;
+  }
+  if (entry.count >= UPLOAD_DAILY_LIMIT) return false;
+  entry.count += 1;
+  return true;
+}
+
 function uploadBufferToCloudinary(buffer) {
   return new Promise((resolve, reject) => {
     const stream = cloudinary.uploader.upload_stream(
@@ -1862,6 +1909,12 @@ function uploadBufferToCloudinary(buffer) {
 app.post('/api/uploads/image', formLimiter, requireAuth, upload.single('image'), async (req, res) => {
   if (!req.file) throw new ApiError(400, 'An image file is required. Use multipart/form-data with field name "image".');
 
+  const detectedType = detectImageType(req.file.buffer);
+  if (!detectedType) throw new ApiError(400, 'The uploaded file is not a valid JPG, PNG, WEBP or GIF image.');
+  if (!consumeUploadQuota(req.user.id)) {
+    throw new ApiError(429, `Daily upload limit of ${UPLOAD_DAILY_LIMIT} images reached. Please try again tomorrow.`);
+  }
+
   if (CLOUDINARY_ENABLED) {
     let result;
     try {
@@ -1873,7 +1926,7 @@ app.post('/api/uploads/image', formLimiter, requireAuth, upload.single('image'),
     return ok(res, { url: result.secure_url, publicId: result.public_id, provider: 'cloudinary' }, 201);
   }
 
-  const extension = MIME_EXTENSION[req.file.mimetype] || '.jpg';
+  const extension = MIME_EXTENSION[detectedType] || '.jpg';
   const filename = `${Date.now()}-${crypto.randomUUID()}${extension}`;
   await fs.promises.writeFile(path.join(UPLOADS_DIR, filename), req.file.buffer);
   return ok(res, { url: `${SERVER_URL}/uploads/${filename}`, publicId: filename, provider: 'local' }, 201);
@@ -2253,6 +2306,28 @@ app.post('/api/bookings', formLimiter, requireAuth, requireRole(ROLES.CUSTOMER),
   const totalAmount = roundMoney(pricePerPerson * body.guestCount);
   if (!Number.isFinite(totalAmount) || totalAmount <= 0) {
     throw new ApiError(400, 'Could not calculate a valid booking amount.');
+  }
+
+  // Volume guard: an identical open request cannot be submitted twice, and one
+  // customer cannot flood a manager's inbox with unlimited open requests.
+  const [identicalRequest, openRequestCount] = await Promise.all([
+    bookingsCol.findOne({
+      customerId: req.user.id,
+      packageId: pkg._id,
+      eventDate,
+      guestCount: body.guestCount,
+      status: 'Pending',
+    }),
+    bookingsCol.countDocuments({ customerId: req.user.id, status: { $in: ACTIVE_BOOKING_STATUSES } }),
+  ]);
+  if (identicalRequest) {
+    throw new ApiError(409, 'You already have an identical pending request for this package, date and guest count.');
+  }
+  if (openRequestCount >= 15) {
+    throw new ApiError(
+      429,
+      'You already have 15 open booking requests. Please wait for some of them to be processed before submitting more.',
+    );
   }
 
   const now = new Date();
@@ -3055,11 +3130,18 @@ async function finalizePayment(tranId, valId) {
   if (!transaction) return { status: 'not_found', reason: 'Transaction not found.' };
   if (transaction.status === 'Paid') return { status: 'paid', transaction };
   if (transaction.status !== 'Pending') {
-    return { status: 'failed', reason: `Transaction is ${transaction.status}.`, transaction };
+    // A captured payment must never be dropped just because a browser fail/cancel
+    // callback (or an admin action) moved the record out of Pending first: the
+    // gateway is still consulted below, and a valid result recovers it to Paid.
+    if (!['Failed', 'Cancelled'].includes(transaction.status)) {
+      return { status: 'failed', reason: `Transaction is ${transaction.status}.`, transaction };
+    }
   }
 
   if (!valId) {
-    await failActivePayment(transaction, 'Failed', 'Missing gateway validation id');
+    // Never mutate a payment from a request that carries no validation id — an
+    // unauthenticated callback must not be able to cancel a pending payment.
+    console.warn(`[payment] Ignoring verification request for ${transaction.transactionId}: no validation id.`);
     return { status: 'failed', reason: 'Missing payment validation id.' };
   }
 
@@ -3069,18 +3151,30 @@ async function finalizePayment(tranId, valId) {
   const currencyMatches = String(validation?.currency || '').toUpperCase() === 'BDT';
   const tranMatches = String(validation?.tran_id || '') === transaction.transactionId;
 
-  if (!['VALID', 'VALIDATED'].includes(gatewayStatus) || !amountMatches || !currencyMatches || !tranMatches) {
+  if (!tranMatches) {
+    // The validation id was issued for a different transaction. Ignore it
+    // completely instead of failing a payment it has nothing to do with.
+    console.warn(`[payment] Ignoring a validation id issued for another transaction (expected ${transaction.transactionId}).`);
+    return { status: 'ignored', reason: 'Validation id does not match this transaction.', transaction };
+  }
+
+  if (!['VALID', 'VALIDATED'].includes(gatewayStatus) || !amountMatches || !currencyMatches) {
     console.warn(
       `[payment] Verification rejected for ${transaction.transactionId}: status=${gatewayStatus || 'unknown'}, amountMatch=${amountMatches}, currencyMatch=${currencyMatches}, tranMatch=${tranMatches}`,
     );
-    await failActivePayment(transaction, 'Failed', 'SSLCommerz verification failed');
-    return { status: 'failed', reason: 'Payment verification failed.' };
+    // Only a genuine gateway rejection may fail a payment that is still Pending.
+    if (transaction.status === 'Pending') {
+      await failActivePayment(transaction, 'Failed', 'SSLCommerz verification failed');
+    }
+    return { status: 'failed', reason: 'Payment verification failed.', transaction };
   }
 
   const now = new Date();
-  // Atomic claim: only one callback/IPN can turn Pending into Paid.
+  // Atomic claim: only one callback/IPN can turn the record into Paid, and a
+  // record marked Failed/Cancelled by an unauthenticated callback is recovered
+  // here once the gateway confirms the money was actually taken.
   const paidTransaction = await transactionsCol.findOneAndUpdate(
-    { _id: transaction._id, status: 'Pending' },
+    { _id: transaction._id, status: { $in: ['Pending', 'Failed', 'Cancelled'] } },
     {
       $set: {
         status: 'Paid',
@@ -3103,6 +3197,27 @@ async function finalizePayment(tranId, valId) {
     if (latest?.status === 'Paid') return { status: 'paid', transaction: latest };
     return { status: 'failed', reason: 'Payment is no longer pending.', transaction: latest };
   }
+
+  if (transaction.status !== 'Pending') {
+    console.warn(
+      `[payment] Recovered ${transaction.transactionId} from ${transaction.status} to Paid after gateway confirmation.`,
+    );
+  }
+
+  // This booking is settled: release any other still-pending payment attempt for
+  // the same booking so a second transaction can never complete as well.
+  await transactionsCol.updateMany(
+    { bookingId: transaction.bookingId, _id: { $ne: transaction._id }, status: 'Pending' },
+    {
+      $set: {
+        status: 'Failed',
+        failureReason: 'Another payment for this booking was already verified',
+        failedAt: now,
+        updatedAt: now,
+      },
+      $unset: { activeKey: '' },
+    },
+  );
 
   // The booking must be Completed and not already Paid. This blocks payment before service
   // completion and also prevents a duplicate successful payment.
@@ -3443,8 +3558,9 @@ async function handleGatewayBrowserCallback(kind, req, res) {
   if (kind === 'success') {
     const valId = typeof data.val_id === 'string' ? data.val_id.trim() : '';
     if (!valId) {
-      await failActivePayment(transaction, 'Failed', 'Missing gateway validation id');
-      return res.redirect(302, appendQueryParams(PAYMENT_FAIL_REDIRECT, { ...baseParams, status: 'failed' }));
+      // No mutation: an unauthenticated POST without a validation id must never
+      // be able to kill a payment. The IPN still validates it server-to-server.
+      return res.redirect(302, appendQueryParams(PAYMENT_FAIL_REDIRECT, { ...baseParams, status: 'verification_pending' }));
     }
     try {
       const result = await finalizePayment(tranId, valId);
@@ -3468,19 +3584,19 @@ async function handleGatewayBrowserCallback(kind, req, res) {
   return res.redirect(302, appendQueryParams(failureBase, { ...baseParams, status: 'failed' }));
 }
 
-app.post('/api/payments/callback/success', async (req, res) => {
+app.post('/api/payments/callback/success', gatewayCallbackLimiter, async (req, res) => {
   await handleGatewayBrowserCallback('success', req, res);
 });
 
-app.post('/api/payments/callback/fail', async (req, res) => {
+app.post('/api/payments/callback/fail', gatewayCallbackLimiter, async (req, res) => {
   await handleGatewayBrowserCallback('fail', req, res);
 });
 
-app.post('/api/payments/callback/cancel', async (req, res) => {
+app.post('/api/payments/callback/cancel', gatewayCallbackLimiter, async (req, res) => {
   await handleGatewayBrowserCallback('cancel', req, res);
 });
 
-app.post('/api/payments/ipn', async (req, res) => {
+app.post('/api/payments/ipn', gatewayCallbackLimiter, async (req, res) => {
   if (!PAYMENT_CONFIGURED) {
     return res.status(503).json({ success: false, message: buildVerificationMissingMessage() });
   }
@@ -3828,7 +3944,9 @@ app.post('/api/manager/packages', formLimiter, requireAuth, requireRole(ROLES.MA
     })),
     additionalInfo: body.additionalInfo || '',
     isPublished: body.isPublished,
-    isFeatured: body.isFeatured,
+    // isFeatured is admin-only: a manager must not be able to place their own
+    // package on the homepage featured grid or at the top of AI recommendations.
+    isFeatured: false,
     isDeleted: false,
     deletedAt: null,
     createdAt: now,
@@ -3860,7 +3978,7 @@ app.patch('/api/manager/packages/:id', formLimiter, requireAuth, requireRole(ROL
   if (body.pricePerPerson !== undefined) update.pricePerPerson = roundMoney(body.pricePerPerson);
   if (body.minGuests !== undefined) update.minGuests = body.minGuests;
   if (body.isPublished !== undefined) update.isPublished = body.isPublished;
-  if (body.isFeatured !== undefined) update.isFeatured = body.isFeatured;
+  // body.isFeatured is intentionally ignored: only the admin can feature a package.
 
   if (body.categoryId !== undefined) {
     const category = await getExistingCategoryOrThrow(body.categoryId);

@@ -661,9 +661,15 @@ TRUST_PROXY_HOPS=1
 - Input validation with Zod for bodies, query params and route params; MongoDB regex inputs are escaped to prevent regex injection; ObjectIds are validated before use.
 - Query/status fields are allow-listed; server computes all prices, totals, payment statuses and role changes.
 - Payment results only change state after server-to-server SSLCommerz validation and amount/currency checks; unique locks prevent double payment.
-- `helmet` security headers, restricted CORS allow-list, request body size limits (1 MB JSON), upload limits (5 MB, image MIME types), and dedicated rate limiters on auth, forms, payment initiation, AI and global API routes.
+- `helmet` security headers, restricted CORS allow-list, request body size limits (1 MB JSON), upload limits (5 MB, image MIME types), and dedicated rate limiters on auth, forms, payment initiation, AI, gateway callbacks/IPN and global API routes.
 - Central error handler hides stack traces/internal messages in production; upstream provider errors are logged server-side and not leaked to clients.
-- Uploaded files are served read-only from `/uploads`; Cloudinary uploads are delivered from Cloudinary's CDN.
+- Uploaded files are served read-only from `/uploads`; Cloudinary uploads are delivered from Cloudinary's CDN. Uploads are validated by **image signature (magic bytes)** rather than the client-declared MIME type, filenames are server-generated UUIDs, and a 50-images/day/account cap protects the local disk fallback.
+- The password strength policy is enforced on **sign-up, password reset, password change and set-password**, not just registration.
+- `isFeatured` is admin-only: a manager cannot place their own package on the homepage grid or at the top of AI recommendations.
+- Public package detail never exposes a manager's personal address; only admins see it.
+- Unauthenticated payment callbacks cannot destroy a payment: they never run without a validation id, validation ids issued for a *different* transaction are ignored, and a valid gateway result **recovers** a transaction that a forged fail/cancel callback had marked `Failed`, so a captured payment can never be silently dropped or charged twice.
+- Transaction ids carry 64 bits of randomness; booking requests are de-duplicated and capped per customer to stop manager inbox flooding.
+- BetterAuth's rate limiter resolves the real client IP behind the proxy (`advanced.ipAddress`), so limits are per visitor instead of one shared bucket.
 
 ---
 
@@ -677,7 +683,7 @@ TRUST_PROXY_HOPS=1
 | Login succeeds but API calls return `401` | Send `Authorization: Bearer <token>` and obtain a fresh token from `GET /api/auth/token` using the session cookie. Tokens expire after `JWT_EXPIRATION`. |
 | Manager gets `403` after role change/deactivation | Manager profile is inactive, or role was changed in DB. Admin must reactivate the manager (`PATCH /api/admin/managers/:userId/status`) or restore role. |
 | Payment initiate returns `503` | `SSLCOMMERZ_STORE_ID` / `SSLCOMMERZ_STORE_PASSWORD` not set, or booking is not `Completed` (returns `409` in that case). |
-| Payment callback redirects to `/payment/failed` | Validation failed (amount/currency mismatch or invalid validation), callback was forged/tampered, or the transaction was already failed. The customer can retry from the app. |
+| Payment callback redirects to `/payment/failed` | Verification rejected (amount/currency mismatch or invalid validation id), or the transaction was already failed. The customer can retry from the app; a late valid IPN still records the payment if the money was taken. |
 | AI chat returns `503` | `GEMINI_API_KEY` is missing on the server. |
 | CORS error from the frontend | Add the exact frontend origin (scheme + host + port) to `CLIENT_URL` or `CLIENT_URLS`. |
 | Images disappear after redeploy | Local `./uploads` is ephemeral on most hosts; configure Cloudinary or persistent disk. |
