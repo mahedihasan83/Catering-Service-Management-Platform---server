@@ -1,18 +1,3 @@
-/**
- * CaterPro — Catering Service Management Platform (Server)
- * ---------------------------------------------------------
- * Complete single-file Express API:
- *  - BetterAuth (MongoDB adapter) + JWT/JWKS verification + RBAC
- *  - Catering packages, embedded menu items, categories & managers
- *  - Booking request -> accept/reject -> progress -> completed -> pay-after-service
- *  - SSLCommerz payment initiation, server-side verification, IPN and callbacks
- *  - Gemini powered CaterPro AI Assistant grounded in live package data
- *  - Reviews, wishlist, notifications, reports, PDF quotation, uploads, email
- *
- * All server logic lives in this file by design. See README.md for the API map
- * and .env.example for every environment variable.
- */
-
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
@@ -41,9 +26,7 @@ import { isIP } from 'node:net';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-/* ============================================================================
- * 1. CONFIGURATION (all secrets come from environment variables)
- * ========================================================================== */
+
 
 function normalizeOrigin(value) {
   return String(value || '').trim().replace(/\/+$/, '');
@@ -69,9 +52,7 @@ if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
 const MONGODB_URI = String(process.env.MONGODB_URI || '').trim();
 if (!MONGODB_URI) throw new Error('Missing required environment variable: MONGODB_URI');
 
-// Optional local DNS troubleshooting for MongoDB Atlas SRV/TXT lookups. Some
-// networks' default resolvers refuse Node's direct DNS queries (querySrv
-// ECONNREFUSED); set MONGODB_DNS_SERVERS=8.8.8.8,1.1.1.1 to use public DNS.
+
 const MONGODB_DNS_SERVERS = String(process.env.MONGODB_DNS_SERVERS || '')
   .split(',')
   .map((server) => server.trim())
@@ -82,8 +63,7 @@ if (MONGODB_DNS_SERVERS.length) {
     throw new Error('MONGODB_DNS_SERVERS must be a comma-separated list of DNS server IP addresses (e.g. 8.8.8.8,1.1.1.1).');
   }
   setDnsServers(MONGODB_DNS_SERVERS);
-  // MongoDB's driver resolves SRV/TXT records via node:dns/promises, which keeps
-  // a separate resolver list. Configure both so Atlas lookups use the same DNS.
+
   setDnsPromisesServers(MONGODB_DNS_SERVERS);
 }
 
@@ -93,7 +73,7 @@ if (BETTER_AUTH_SECRET.length < 32) {
 }
 
 let APP_URL = normalizeOrigin(process.env.BETTER_AUTH_URL || `http://localhost:${PORT}`);
-// Be forgiving if someone pastes ".../api/auth" as the auth URL.
+
 if (APP_URL.endsWith('/api/auth')) {
   console.warn('[config] BETTER_AUTH_URL should be an origin (without /api/auth). Normalizing it.');
   APP_URL = APP_URL.slice(0, -'/api/auth'.length);
@@ -127,20 +107,19 @@ const DISABLE_RATE_LIMIT = String(process.env.DISABLE_RATE_LIMIT || '').toLowerC
 const UPLOADS_DIR = path.join(__dirname, 'uploads');
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
-// Admin seed (optional but recommended: creates the first admin safely).
 const ADMIN_EMAIL = String(process.env.ADMIN_EMAIL || '').trim().toLowerCase();
 const ADMIN_PASSWORD = String(process.env.ADMIN_PASSWORD || '');
 const ADMIN_NAME = String(process.env.ADMIN_NAME || 'CaterPro Admin').trim() || 'CaterPro Admin';
 
-// Google OAuth (optional).
+
 const GOOGLE_CLIENT_ID = String(process.env.GOOGLE_CLIENT_ID || '').trim();
 const GOOGLE_CLIENT_SECRET = String(process.env.GOOGLE_CLIENT_SECRET || '').trim();
 const GOOGLE_ENABLED = Boolean(GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET);
 
-// JWT plugin options.
+
 const JWT_EXPIRATION = String(process.env.JWT_EXPIRATION || '15m').trim();
 
-// SSLCommerz payment gateway.
+
 const SSL_STORE_ID = String(process.env.SSLCOMMERZ_STORE_ID || '').trim();
 const SSL_STORE_PASSWORD = String(process.env.SSLCOMMERZ_STORE_PASSWORD || '').trim();
 const SSL_SANDBOX = String(process.env.SSLCOMMERZ_IS_SANDBOX ?? 'true').toLowerCase() !== 'false';
@@ -153,13 +132,13 @@ const PAYMENT_SUCCESS_REDIRECT = normalizeOrigin(process.env.PAYMENT_SUCCESS_RED
 const PAYMENT_FAIL_REDIRECT = normalizeOrigin(process.env.PAYMENT_FAIL_REDIRECT_URL || `${PRIMARY_CLIENT_URL}/payment/failed`);
 const PAYMENT_CANCEL_REDIRECT = normalizeOrigin(process.env.PAYMENT_CANCEL_REDIRECT_URL || `${PRIMARY_CLIENT_URL}/payment/cancel`);
 
-// Gemini AI.
+
 const GEMINI_API_KEY = String(process.env.GEMINI_API_KEY || '').trim();
 const GEMINI_MODEL = (String(process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim().replace(/[^a-zA-Z0-9._-]/g, '')) || 'gemini-3.5-flash-lite';
-// Advanced / testing override. Leave unset to use Google's official Generative Language API.
+
 const GEMINI_API_BASE_URL = normalizeOrigin(process.env.GEMINI_API_BASE_URL || 'https://generativelanguage.googleapis.com');
 
-// Cloudinary image hosting (optional; local /uploads is used as fallback).
+
 const CLOUDINARY_CLOUD_NAME = String(process.env.CLOUDINARY_CLOUD_NAME || '').trim();
 const CLOUDINARY_API_KEY = String(process.env.CLOUDINARY_API_KEY || '').trim();
 const CLOUDINARY_API_SECRET = String(process.env.CLOUDINARY_API_SECRET || '').trim();
@@ -173,7 +152,7 @@ if (CLOUDINARY_ENABLED) {
   });
 }
 
-// SMTP email notifications (optional).
+
 const SMTP_HOST = String(process.env.SMTP_HOST || '').trim();
 const SMTP_PORT = Number(process.env.SMTP_PORT || 587);
 const SMTP_SECURE = String(process.env.SMTP_SECURE || '').toLowerCase() === 'true' || SMTP_PORT === 465;
@@ -182,9 +161,7 @@ const SMTP_PASS = String(process.env.SMTP_PASS || '');
 const MAIL_FROM = String(process.env.MAIL_FROM || 'CaterPro <no-reply@caterpro.local>').trim();
 const SMTP_ENABLED = Boolean(SMTP_HOST && MAIL_FROM);
 
-/* ============================================================================
- * 2. DATABASE CONNECTION & COLLECTIONS
- * ========================================================================== */
+
 
 const mongoClient = new MongoClient(MONGODB_URI, {
   maxPoolSize: 20,
@@ -203,12 +180,12 @@ try {
 const db = process.env.MONGODB_DB_NAME ? mongoClient.db(process.env.MONGODB_DB_NAME) : mongoClient.db();
 await db.command({ ping: 1 });
 
-// BetterAuth collections (singular names are BetterAuth's defaults).
+
 const users = db.collection('user');
 const sessions = db.collection('session');
 const accounts = db.collection('account');
 const verifications = db.collection('verification');
-// Application collections.
+
 const managers = db.collection('managers');
 const categories = db.collection('categories');
 const packagesCol = db.collection('packages');
@@ -222,9 +199,6 @@ const reportsCol = db.collection('bookingReports');
 const contactMessagesCol = db.collection('contactMessages');
 const newsletterSubscribersCol = db.collection('newsletterSubscribers');
 
-/* ============================================================================
- * 3. CONSTANTS, ERRORS & SMALL UTILITIES
- * ========================================================================== */
 
 const ROLES = Object.freeze({ CUSTOMER: 'customer', MANAGER: 'manager', ADMIN: 'admin' });
 const ALL_ROLES = Object.values(ROLES);
@@ -238,8 +212,7 @@ const CONFIRMED_LIKE_STATUSES = ['Confirmed', 'Preparation', 'In Progress', 'Com
 const ACCEPTED_EVENT_STATUSES = ['Confirmed', 'Preparation', 'In Progress', 'Completed'];
 const BOOKING_STATUSES = ['Pending', 'Confirmed', 'Preparation', 'In Progress', 'Completed', 'Rejected', 'Cancelled'];
 const PAYMENT_STATUSES = ['Unpaid', 'Pending', 'Paid', 'Failed', 'Refunded'];
-// Booking paymentStatus values for a Completed booking that still owes money
-// (Refunded payments are never payable again online).
+
 const AWAITING_PAYMENT_STATUSES = ['Unpaid', 'Pending', 'Failed'];
 const TRANSACTION_STATUSES = ['Pending', 'Paid', 'Failed', 'Cancelled', 'Refunded'];
 const NEXT_EVENT_STATUS = Object.freeze({
@@ -350,7 +323,7 @@ function paginationMeta(total, page, limit) {
 }
 
 function exactIdFilter(id) {
-  // BetterAuth IDs are strings; app collection IDs are ObjectIds. This handles both safely.
+
   return id instanceof ObjectId ? id : String(id);
 }
 
@@ -363,9 +336,6 @@ function optionObjectId(value, field) {
   throw new ApiError(500, `Invalid stored reference for ${field || 'field'}.`);
 }
 
-/* ============================================================================
- * 4. ZOD SCHEMAS & QUERY HELPERS
- * ========================================================================== */
 
 const emptyToUndefined = (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value);
 
@@ -459,7 +429,6 @@ const packageCreateSchema = packageBaseSchema.extend({
   isFeatured: z.boolean().optional().default(false),
 });
 
-// Exclude menuItems minimum for PATCH (partial update).
 const packageUpdateSchema = z.object({
   name: packageBaseSchema.shape.name.optional(),
   description: packageBaseSchema.shape.description.optional(),
@@ -534,7 +503,7 @@ const partnerApplicationSchema = z.object({
   businessImage: optionalUrl,
 });
 
-// Public Contact Us form (no account required).
+
 const contactMessageSchema = z.object({
   name: z.string().trim().min(2, 'Name is too short').max(80, 'Name is too long'),
   email: z.string().trim().toLowerCase().email('A valid email is required').max(200),
@@ -542,7 +511,6 @@ const contactMessageSchema = z.object({
   message: z.string().trim().min(10, 'Message must be at least 10 characters').max(2000, 'Message is too long'),
 });
 
-// Footer newsletter subscription (UI-only requirement, stored for the admin).
 const newsletterSubscribeSchema = z.object({
   email: z.string().trim().toLowerCase().email('A valid email is required').max(200),
 });
@@ -560,7 +528,7 @@ const managerProfileUpdateSchema = z.object({
   contactNumber: z.string().trim().min(6, 'Contact number is too short').max(30, 'Contact number is too long').optional(),
   address: z.string().trim().min(5, 'Address is too short').max(300, 'Address is too long').optional(),
   businessImage: optionalUrl,
-  // Optional personal fields so the manager profile page can save everything in one call.
+
   name: z.string().trim().min(2, 'Name is too short').max(80, 'Name is too long').optional(),
   image: optionalUrl,
   phone: z.string().trim().max(30).refine((value) => value === '' || /^[0-9+\-\s()]{6,30}$/.test(value), 'Phone number is invalid').optional(),
@@ -647,7 +615,7 @@ const paymentVerifySchema = z
     message: 'bookingId or transactionId is required.',
   });
 
-// Public package list (Challenge 1: DB-level search + filter + sort + pagination).
+
 const publicPackageQuerySchema = z.object({
   search: optionalQueryString(100),
   category: optionalQueryString(100),
@@ -774,9 +742,7 @@ function sortToMongo(sort) {
   }
 }
 
-/* ============================================================================
- * 5. BETTER AUTH (MongoDB adapter + email/password + Google + JWT plugin)
- * ========================================================================== */
+
 
 if (!ADMIN_EMAIL || !ADMIN_PASSWORD) {
   console.warn('[seed] ADMIN_EMAIL / ADMIN_PASSWORD not set. No admin will be seeded automatically.');
@@ -803,7 +769,7 @@ const auth = betterAuth({
     : {},
   user: {
     additionalFields: {
-      // input:false is the critical guard that stops clients from self-assigning roles.
+      
       role: { type: 'string', defaultValue: ROLES.CUSTOMER, input: false },
       phone: { type: 'string', required: false, defaultValue: '', input: true },
       address: { type: 'string', required: false, defaultValue: '', input: true },
@@ -818,10 +784,7 @@ const auth = betterAuth({
     defaultCookieAttributes: APP_IS_HTTPS
       ? { httpOnly: true, secure: true, sameSite: 'none', path: '/' }
       : { httpOnly: true, secure: false, sameSite: 'lax', path: '/' },
-    // Behind Render/Railway/Nginx the client IP only exists in forwarded headers.
-    // Without this, BetterAuth's built-in rate limiter cannot resolve an IP and
-    // falls back to ONE shared bucket for every visitor (3 sign-ins / 10s for the
-    // whole platform), which would randomly 429 real logins in production.
+
     ipAddress: {
       ipAddressHeaders: ['x-forwarded-for', 'x-real-ip', 'cf-connecting-ip', 'true-client-ip'],
       trustedProxies: [
@@ -835,10 +798,7 @@ const auth = betterAuth({
         'fe80::/10',
       ],
     },
-    // BetterAuth's MongoDB adapter stores ids as ObjectId by default. Providing a
-    // string id generator makes every BetterAuth id (user._id, session.userId,
-    // account.userId ...) a plain 32-char hex string, so the rest of this API can
-    // safely match them with the string userId values on our own collections.
+
     database: {
       generateId: () => crypto.randomBytes(16).toString('hex'),
     },
@@ -846,17 +806,16 @@ const auth = betterAuth({
   databaseHooks: {
     user: {
       create: {
-        // Defence in depth: every signup starts as customer, regardless of payload.
+     
         before: async (user) => ({ data: { ...user, role: ROLES.CUSTOMER } }),
       },
     },
   },
   hooks: {
     before: createAuthMiddleware(async (ctx) => {
-      // Enforce the same strength policy on every path that sets a password, so a
-      // weak reset/change password cannot bypass the sign-up policy.
+ 
       if (['/sign-up/email', '/reset-password', '/change-password', '/set-password'].includes(ctx.path)) {
-        // sign-up uses `password`; reset/change/set use `newPassword`.
+     
         const password = ctx.body?.password ?? ctx.body?.newPassword;
         if (typeof password !== 'string' || !isStrongPassword(password)) {
           throw new BetterAuthAPIError('BAD_REQUEST', { message: PASSWORD_POLICY_MESSAGE });
@@ -881,14 +840,7 @@ const auth = betterAuth({
   ],
 });
 
-/* ============================================================================
- * 6. AUTH MIDDLEWARE (Bearer JWT verified with BetterAuth JWKS; role from DB)
- * ========================================================================== */
 
-// The Next.js client hosts the BetterAuth endpoints used by the browser
-// (`<CLIENT_URL>/api/auth/*`) and signs the JWTs with that origin as issuer and
-// audience. Verify against the client's JWKS so the two apps stay aligned even
-// when this API is deployed on a different origin.
 const AUTH_ISSUER_URL = PRIMARY_CLIENT_URL;
 const JWKS = createRemoteJWKSet(new URL(`${AUTH_ISSUER_URL}/api/auth/jwks`));
 
@@ -952,9 +904,7 @@ const requireRole = (...allowedRoles) => (req, res, next) => {
   next();
 };
 
-/* ============================================================================
- * 7. SERIALIZERS & DECORATORS
- * ========================================================================== */
+
 
 function serializeUser(user) {
   if (!user) return null;
@@ -1052,8 +1002,7 @@ function serializePackage(doc, { category = null, manager = null, rating = null,
     if (managerMode === 'full' || managerMode === 'admin') {
       data.manager.description = manager.description || '';
       data.manager.contactNumber = manager.contactNumber || '';
-      // The manager's address often IS their home address (it is seeded from the
-      // personal profile), so it is only exposed to admins — never publicly.
+
       if (managerMode === 'admin') data.manager.address = manager.address || '';
     }
     if (managerMode === 'admin') data.manager.status = manager.status || 'inactive';
@@ -1188,8 +1137,7 @@ function makeBookingCode() {
 }
 
 function makeTransactionId() {
-  // 64 bits of randomness: the id is referenced by public gateway callbacks, so
-  // it must not be guessable from a timestamp alone.
+
   return `TXN-${Date.now()}-${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
 }
 
@@ -1210,7 +1158,7 @@ function parseDateRange(fromValue, toValue) {
   if (toValue) {
     const to = new Date(toValue);
     if (Number.isNaN(to.getTime())) throw new ApiError(400, 'Invalid end date.');
-    // Date-only values should include the whole end day.
+    
     if (/^\d{4}-\d{2}-\d{2}$/.test(String(toValue).trim())) to.setUTCHours(23, 59, 59, 999);
     range.$lte = to;
   }
@@ -1220,9 +1168,7 @@ function parseDateRange(fromValue, toValue) {
   return Object.keys(range).length ? range : null;
 }
 
-/* ============================================================================
- * 8. NOTIFICATIONS, EMAIL & OTHER SHARED SERVICES
- * ========================================================================== */
+
 
 async function notify({ userId, type, title, message, link = '' }) {
   if (!userId) return;
@@ -1319,9 +1265,6 @@ function buildVerificationMissingMessage() {
   return 'Payment gateway is not configured on the server. Please set SSLCOMMERZ_STORE_ID and SSLCOMMERZ_STORE_PASSWORD.';
 }
 
-/* ============================================================================
- * 9. EXPRESS APP, SECURITY MIDDLEWARE & BETTER AUTH HANDLER
- * ========================================================================== */
 
 const app = express();
 app.disable('x-powered-by');
@@ -1335,7 +1278,7 @@ app.use((req, res, next) => {
 
 app.use(
   helmet({
-    contentSecurityPolicy: false, // JSON API; the frontend serves HTML.
+    contentSecurityPolicy: false, 
     crossOriginResourcePolicy: { policy: 'cross-origin' },
   }),
 );
@@ -1343,7 +1286,7 @@ app.use(
 app.use(
   cors({
     origin(origin, callback) {
-      // Requests without Origin (curl, server-to-server, payment gateway callbacks) are allowed.
+
       if (!origin) return callback(null, true);
       if (CLIENT_ORIGINS.has(normalizeOrigin(origin))) return callback(null, true);
       return callback(new ApiError(403, 'This origin is not allowed by CORS.'));
@@ -1404,8 +1347,7 @@ const paymentLimiter = rateLimit({
   handler: rateLimitHandler('Too many payment attempts. Please try again later.'),
 });
 
-// Public gateway callbacks/IPN: they must stay reachable for SSLCommerz, but are
-// rate limited so nobody can hammer the validator API through this server.
+
 const gatewayCallbackLimiter = rateLimit({
   ...limiterOptions,
   windowMs: 15 * 60 * 1000,
@@ -1423,15 +1365,12 @@ const formLimiter = rateLimit({
 app.use('/api', globalApiLimiter);
 app.use(['/api/auth/sign-in/email', '/api/auth/sign-up/email'], authLimiter);
 
-// BetterAuth must be mounted BEFORE express.json / urlencoded body parsers.
 app.all(['/api/auth', '/api/auth/*splat'], toNodeHandler(auth));
 
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: false, limit: '1mb' }));
 
-/* ============================================================================
- * 10. HEALTH & PUBLIC CATALOGUE APIs
- * ========================================================================== */
+
 
 async function getActiveManagerIds() {
   const rows = await managers.find({ status: 'active' }).project({ userId: 1 }).toArray();
@@ -1556,8 +1495,7 @@ app.get('/api/categories', async (req, res) => {
   );
 });
 
-// Public package listing: search, category, price range, guest count, sorting and pagination
-// are all executed by MongoDB (not by filtering an already-downloaded array on the client).
+
 app.get('/api/packages', async (req, res) => {
   const q = parse(publicPackageQuerySchema, req.query);
 
@@ -1646,9 +1584,6 @@ app.get('/api/testimonials', async (req, res) => {
   return ok(res, docs.map(serializeReview), 200, { total: docs.length });
 });
 
-/* ============================================================================
- * 11. CATERPRO AI ASSISTANT (Gemini, grounded in live package data)
- * ========================================================================== */
 
 const aiChatSchema = z.object({
   message: z.string().trim().min(2, 'Please write a slightly longer message').max(1500, 'Message is too long'),
@@ -1671,8 +1606,7 @@ const aiChatSchema = z.object({
 app.post('/api/ai/chat', aiLimiter, async (req, res) => {
   const body = parse(aiChatSchema, req.body);
 
-  // Always pull the package catalogue from MongoDB on every request so recommendations
-  // can never contain invented packages, stale prices, or unavailable services.
+
   const filter = await publicPackageFilter();
   const packageDocs = await packagesCol.find(filter).sort({ isFeatured: -1, createdAt: -1 }).limit(60).toArray();
   const packages = await decoratePackageDocs(packageDocs, { managerMode: 'summary' });
@@ -1860,8 +1794,8 @@ ${JSON.stringify(catalogue)}`;
     return item;
   });
 
-  // If the model returned ids but all were invalid, strip any accidental id-like claims from reply
-  // by simply returning the sanitized reply + verified recommendations (frontend renders real cards).
+  
+  
   return ok(res, {
     reply: rawReply,
     recommendations,
@@ -1871,9 +1805,9 @@ ${JSON.stringify(catalogue)}`;
   });
 });
 
-/* ============================================================================
- * 12. IMAGE UPLOADS (Cloudinary when configured, local /uploads fallback)
- * ========================================================================== */
+
+
+
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -1894,8 +1828,8 @@ const MIME_EXTENSION = {
   'image/gif': '.gif',
 };
 
-// The declared MIME type comes from the client and can be spoofed, so the file
-// content itself is checked against real image signatures before anything is stored.
+
+
 function detectImageType(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 12) return null;
   if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg';
@@ -1905,8 +1839,8 @@ function detectImageType(buffer) {
   return null;
 }
 
-// Best-effort per-account daily upload cap so one account cannot fill the disk
-// with the local ./uploads fallback (Cloudinary deployments are unaffected).
+
+
 const UPLOAD_DAILY_LIMIT = 50;
 const uploadQuota = new Map();
 
@@ -1968,9 +1902,9 @@ app.post('/api/uploads/image', formLimiter, requireAuth, upload.single('image'),
   return ok(res, { url: `${SERVER_URL}/uploads/${filename}`, publicId: filename, provider: 'local' }, 201);
 });
 
-/* ============================================================================
- * 13. AUTHENTICATED PROFILE, NOTIFICATIONS & PARTNER APPLICATIONS
- * ========================================================================== */
+
+
+
 
 app.get('/api/me', requireAuth, async (req, res) => {
   const unreadCount = await notificationsCol.countDocuments({ userId: req.user.id, read: false });
@@ -1998,7 +1932,7 @@ app.patch('/api/profile', formLimiter, requireAuth, async (req, res) => {
   update.updatedAt = now;
   await users.updateOne({ _id: req.user.id }, { $set: update });
 
-  // If a manager changes their personal name/image, keep empty business fields in sync.
+  
   if (req.user.role === ROLES.MANAGER) {
     const managerUpdate = { updatedAt: now };
     if (body.name !== undefined) managerUpdate.nameSnapshot = body.name;
@@ -2078,8 +2012,8 @@ app.patch('/api/notifications/:id/read', requireAuth, async (req, res) => {
   });
 });
 
-// A customer applies to become a catering partner. Only an admin can approve and
-// promote the account, so nobody can self-assign the manager role.
+
+
 app.post('/api/partner-applications', formLimiter, requireAuth, requireRole(ROLES.CUSTOMER), async (req, res) => {
   const body = parse(partnerApplicationSchema, req.body);
   const pending = await applicationsCol.findOne({ applicantId: req.user.id, status: 'Pending' });
@@ -2117,10 +2051,10 @@ app.get('/api/partner-applications/me', requireAuth, async (req, res) => {
   return ok(res, doc ? serializeApplication(doc) : null);
 });
 
-/* ------------------------- Public: Contact & Newsletter ------------------ */
 
-// Contact Us form. Public so visitors without an account can reach the team;
-// the message is stored for the admin and an in-app notification is raised.
+
+
+
 app.post('/api/contact', formLimiter, async (req, res) => {
   const body = parse(contactMessageSchema, req.body);
 
@@ -2138,7 +2072,7 @@ app.post('/api/contact', formLimiter, async (req, res) => {
     updatedAt: now,
   };
 
-  // Logged-in visitors get their message linked to their account (optional).
+  
   try {
     const header = req.headers.authorization;
     if (typeof header === 'string' && /^Bearer\s+\S+$/i.test(header.trim())) {
@@ -2146,7 +2080,7 @@ app.post('/api/contact', formLimiter, async (req, res) => {
       doc.userId = user.id;
     }
   } catch {
-    // Anonymous contact submissions are perfectly valid.
+    
   }
 
   const result = await contactMessagesCol.insertOne(doc);
@@ -2186,7 +2120,7 @@ app.post('/api/contact', formLimiter, async (req, res) => {
   );
 });
 
-// Newsletter subscription (footer). Idempotent: re-submitting is not an error.
+
 app.post('/api/newsletter/subscribe', formLimiter, async (req, res) => {
   const body = parse(newsletterSubscribeSchema, req.body);
 
@@ -2221,9 +2155,9 @@ app.post('/api/newsletter/subscribe', formLimiter, async (req, res) => {
   return ok(res, { email: body.email, status: 'subscribed', alreadySubscribed: false }, 201);
 });
 
-/* ============================================================================
- * 14. BOOKINGS — CREATE, REVIEWS, REPORTS & PDF QUOTATION
- * ========================================================================== */
+
+
+
 
 function bookingFilterFromQuery(q, base = {}) {
   const filter = { ...base };
@@ -2321,8 +2255,8 @@ async function summarizeTransactions(match) {
 }
 
 app.post('/api/bookings', formLimiter, requireAuth, requireRole(ROLES.CUSTOMER), async (req, res) => {
-  // Only these validated fields are read. pricePerPerson / totalAmount / status / paymentStatus
-  // sent by a client are stripped by Zod and can never influence the calculation.
+  
+  
   const body = parse(bookingCreateSchema, req.body);
 
   const pkg = await findPublicPackageOrThrow(new ObjectId(body.packageId));
@@ -2344,8 +2278,8 @@ app.post('/api/bookings', formLimiter, requireAuth, requireRole(ROLES.CUSTOMER),
     throw new ApiError(400, 'Could not calculate a valid booking amount.');
   }
 
-  // Volume guard: an identical open request cannot be submitted twice, and one
-  // customer cannot flood a manager's inbox with unlimited open requests.
+  
+  
   const [identicalRequest, openRequestCount] = await Promise.all([
     bookingsCol.findOne({
       customerId: req.user.id,
@@ -2627,7 +2561,7 @@ function buildQuotationPdf({ booking }) {
         doc.font('Helvetica').fontSize(10.5).fillColor(DARK).text(String(value || '—'), x, doc.y, { width });
       };
 
-      // Header band
+      
       doc.rect(0, 0, doc.page.width, 112).fill(GREEN);
       doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(28).text('CaterPro', 50, 34);
       doc.font('Helvetica').fontSize(10).fillColor('#bbf7d0').text('Catering Service Management Platform', 50, 72);
@@ -2659,7 +2593,7 @@ function buildQuotationPdf({ booking }) {
       );
       y = doc.y + 18;
 
-      // Customer & manager cards
+      
       const cardWidth = (pageWidth - 16) / 2;
       const cardTop = y;
       doc.roundedRect(50, cardTop, cardWidth, 86, 8).fillAndStroke('#f8fafc', LINE);
@@ -2677,7 +2611,7 @@ function buildQuotationPdf({ booking }) {
 
       y = cardTop + 106;
 
-      // Event details
+      
       doc.font('Helvetica-Bold').fontSize(12).fillColor(DARK).text('Event Details', 50, y);
       y = doc.y + 12;
       const colWidth = (pageWidth - 20) / 3;
@@ -2693,7 +2627,7 @@ function buildQuotationPdf({ booking }) {
       doc.moveTo(50, y).lineTo(50 + pageWidth, y).strokeColor(LINE).lineWidth(1).stroke();
       y += 18;
 
-      // Included menu items
+      
       ensureSpace(90);
       doc.font('Helvetica-Bold').fontSize(12).fillColor(DARK).text('Package & Included Menu Items', 50, y);
       y = doc.y + 10;
@@ -2724,7 +2658,7 @@ function buildQuotationPdf({ booking }) {
         y = doc.y + 10;
       }
 
-      // Pricing box
+      
       ensureSpace(170);
       y += 6;
       doc.moveTo(50, y).lineTo(50 + pageWidth, y).strokeColor(LINE).lineWidth(1).stroke();
@@ -2761,7 +2695,7 @@ function buildQuotationPdf({ booking }) {
       );
       y = doc.y + 24;
 
-      // Footer
+      
       doc.moveTo(50, doc.page.height - 62).lineTo(50 + pageWidth, doc.page.height - 62).strokeColor(LINE).lineWidth(1).stroke();
       doc.font('Helvetica').fontSize(8.5).fillColor(MUTED).text(
         `Generated by CaterPro on ${new Date().toLocaleString('en-GB')}  •  ${booking.bookingCode}  •  This is a system-generated quotation.`,
@@ -2799,9 +2733,9 @@ app.get('/api/bookings/:id/quotation', requireAuth, async (req, res) => {
   return res.send(pdfBuffer);
 });
 
-/* ============================================================================
- * 15. CUSTOMER DASHBOARD APIs
- * ========================================================================== */
+
+
+
 
 app.get('/api/customer/overview', requireAuth, requireRole(ROLES.CUSTOMER), async (req, res) => {
   const customerId = req.user.id;
@@ -3052,9 +2986,9 @@ app.get('/api/customer/payments', requireAuth, requireRole(ROLES.CUSTOMER), asyn
   });
 });
 
-/* ============================================================================
- * 16. WISHLIST (optional feature for customers)
- * ========================================================================== */
+
+
+
 
 app.get('/api/wishlist', requireAuth, requireRole(ROLES.CUSTOMER), async (req, res) => {
   const rows = await wishlistsCol.find({ userId: req.user.id }).sort({ createdAt: -1 }).toArray();
@@ -3104,9 +3038,9 @@ app.delete('/api/wishlist/:packageId', requireAuth, requireRole(ROLES.CUSTOMER),
   return ok(res, { packageId: safeId(packageId), saved: false });
 });
 
-/* ============================================================================
- * 17. PAYMENTS — SSLCommerz (initiate, server-side verification, IPN, callbacks)
- * ========================================================================== */
+
+
+
 
 function appendQueryParams(baseUrl, params) {
   const url = new URL(baseUrl);
@@ -3132,7 +3066,7 @@ async function failActivePayment(transaction, nextStatus, reason) {
     { returnDocument: 'after' },
   );
   if (updated) {
-    // Only move the booking from Pending -> Failed. Never touch a Paid booking.
+    
     await bookingsCol.updateOne(
       { _id: transaction.bookingId, paymentStatus: 'Pending' },
       { $set: { paymentStatus: 'Failed', updatedAt: now } },
@@ -3153,12 +3087,12 @@ async function validateSslPayment(valId) {
   return response.json();
 }
 
-/**
- * Verifies a payment exclusively with SSLCommerz's validation API. Amount, currency,
- * transaction id and status are all checked before a booking can ever become Paid.
- * Returns { status: 'paid' | 'failed' | 'not_found', reason?, transaction?, booking? }.
- * Network errors are thrown so callbacks can leave the transaction Pending for IPN retry.
- */
+
+
+
+
+
+
 async function finalizePayment(tranId, valId) {
   if (!PAYMENT_CONFIGURED) throw new ApiError(503, buildVerificationMissingMessage());
 
@@ -3166,17 +3100,17 @@ async function finalizePayment(tranId, valId) {
   if (!transaction) return { status: 'not_found', reason: 'Transaction not found.' };
   if (transaction.status === 'Paid') return { status: 'paid', transaction };
   if (transaction.status !== 'Pending') {
-    // A captured payment must never be dropped just because a browser fail/cancel
-    // callback (or an admin action) moved the record out of Pending first: the
-    // gateway is still consulted below, and a valid result recovers it to Paid.
+    
+    
+    
     if (!['Failed', 'Cancelled'].includes(transaction.status)) {
       return { status: 'failed', reason: `Transaction is ${transaction.status}.`, transaction };
     }
   }
 
   if (!valId) {
-    // Never mutate a payment from a request that carries no validation id — an
-    // unauthenticated callback must not be able to cancel a pending payment.
+    
+    
     console.warn(`[payment] Ignoring verification request for ${transaction.transactionId}: no validation id.`);
     return { status: 'failed', reason: 'Missing payment validation id.' };
   }
@@ -3188,8 +3122,8 @@ async function finalizePayment(tranId, valId) {
   const tranMatches = String(validation?.tran_id || '') === transaction.transactionId;
 
   if (!tranMatches) {
-    // The validation id was issued for a different transaction. Ignore it
-    // completely instead of failing a payment it has nothing to do with.
+    
+    
     console.warn(`[payment] Ignoring a validation id issued for another transaction (expected ${transaction.transactionId}).`);
     return { status: 'ignored', reason: 'Validation id does not match this transaction.', transaction };
   }
@@ -3198,7 +3132,7 @@ async function finalizePayment(tranId, valId) {
     console.warn(
       `[payment] Verification rejected for ${transaction.transactionId}: status=${gatewayStatus || 'unknown'}, amountMatch=${amountMatches}, currencyMatch=${currencyMatches}, tranMatch=${tranMatches}`,
     );
-    // Only a genuine gateway rejection may fail a payment that is still Pending.
+    
     if (transaction.status === 'Pending') {
       await failActivePayment(transaction, 'Failed', 'SSLCommerz verification failed');
     }
@@ -3206,9 +3140,9 @@ async function finalizePayment(tranId, valId) {
   }
 
   const now = new Date();
-  // Atomic claim: only one callback/IPN can turn the record into Paid, and a
-  // record marked Failed/Cancelled by an unauthenticated callback is recovered
-  // here once the gateway confirms the money was actually taken.
+  
+  
+  
   const paidTransaction = await transactionsCol.findOneAndUpdate(
     { _id: transaction._id, status: { $in: ['Pending', 'Failed', 'Cancelled'] } },
     {
@@ -3240,8 +3174,8 @@ async function finalizePayment(tranId, valId) {
     );
   }
 
-  // This booking is settled: release any other still-pending payment attempt for
-  // the same booking so a second transaction can never complete as well.
+  
+  
   await transactionsCol.updateMany(
     { bookingId: transaction.bookingId, _id: { $ne: transaction._id }, status: 'Pending' },
     {
@@ -3255,8 +3189,8 @@ async function finalizePayment(tranId, valId) {
     },
   );
 
-  // The booking must be Completed and not already Paid. This blocks payment before service
-  // completion and also prevents a duplicate successful payment.
+  
+  
   const booking = await bookingsCol.findOneAndUpdate(
     { _id: transaction.bookingId, status: 'Completed', paymentStatus: { $in: AWAITING_PAYMENT_STATUSES } },
     { $set: { paymentStatus: 'Paid', paidAt: now, refundedAt: null, updatedAt: now } },
@@ -3264,8 +3198,8 @@ async function finalizePayment(tranId, valId) {
   );
 
   if (!booking) {
-    // Extremely rare race (e.g. admin cancelled the booking while the gateway was completing).
-    // Keep an auditable record and release the payment lock for manual refund handling.
+    
+    
     console.error(
       `[payment] CRITICAL: transaction ${transaction.transactionId} was paid but booking ${safeId(transaction.bookingId)} was not eligible. Marking transaction Refunded for manual review.`,
     );
@@ -3349,7 +3283,7 @@ app.post('/api/payments/initiate', paymentLimiter, requireAuth, requireRole(ROLE
   const booking = await bookingsCol.findOne({ _id: bookingId, customerId: req.user.id });
   if (!booking) throw new ApiError(404, 'Booking not found.');
 
-  // Payment is strictly pay-after-service: only Completed bookings can be paid.
+  
   if (booking.status !== 'Completed') {
     throw new ApiError(
       409,
@@ -3380,7 +3314,7 @@ app.post('/api/payments/initiate', paymentLimiter, requireAuth, requireRole(ROLE
       if (!hasUrl) {
         throw new ApiError(409, 'Your payment is already being initialized. Please try again in a moment.');
       }
-      // Resume the existing, still-valid gateway session instead of double-charging.
+      
       await bookingsCol.updateOne(
         { _id: bookingId, paymentStatus: { $ne: 'Paid' } },
         { $set: { paymentStatus: 'Pending', updatedAt: now } },
@@ -3408,12 +3342,12 @@ app.post('/api/payments/initiate', paymentLimiter, requireAuth, requireRole(ROLE
     customerEmail: booking.customerEmail,
     managerId: booking.managerId,
     managerBusinessName: booking.managerBusinessName,
-    amount: roundMoney(booking.totalAmount), // server-calculated amount only
+    amount: roundMoney(booking.totalAmount), 
     currency: 'BDT',
     paymentMethod: 'SSLCommerz',
     provider: 'sslcommerz',
     status: 'Pending',
-    activeKey: safeId(bookingId), // unique sparse index -> one Pending/Paid payment per booking
+    activeKey: safeId(bookingId), 
     gatewaySessionKey: '',
     gatewayRedirectUrl: '',
     valId: '',
@@ -3536,8 +3470,8 @@ app.post('/api/payments/initiate', paymentLimiter, requireAuth, requireRole(ROLE
   }
 
   const paymentUrl = typeof gatewayResponse?.GatewayPageURL === 'string' ? gatewayResponse.GatewayPageURL : '';
-  // Official SSLCommerz endpoints always return HTTPS. Plain HTTP is accepted
-  // only when SSLCOMMERZ_BASE_URL itself points at an explicit HTTP test/mock gateway.
+  
+  
   const paymentUrlIsSecure =
     /^https:\/\//i.test(paymentUrl) || (SSL_BASE_URL.startsWith('http://') && /^http:\/\//i.test(paymentUrl));
   if (gatewayResponse?.status !== 'SUCCESS' || !paymentUrlIsSecure) {
@@ -3571,9 +3505,9 @@ app.post('/api/payments/initiate', paymentLimiter, requireAuth, requireRole(ROLE
   );
 });
 
-// Authenticated customer payment status lookup for the payment result page.
-// It never trusts browser-supplied gateway parameters: status is read from the
-// server-side records that only verified callbacks/IPN can update.
+
+
+
 app.post('/api/payments/verify', requireAuth, requireRole(ROLES.CUSTOMER), async (req, res) => {
   const body = parse(paymentVerifySchema, req.body);
 
@@ -3653,8 +3587,8 @@ async function handleGatewayBrowserCallback(kind, req, res) {
   if (kind === 'success') {
     const valId = typeof data.val_id === 'string' ? data.val_id.trim() : '';
     if (!valId) {
-      // No mutation: an unauthenticated POST without a validation id must never
-      // be able to kill a payment. The IPN still validates it server-to-server.
+      
+      
       return res.redirect(302, appendQueryParams(PAYMENT_FAIL_REDIRECT, { ...baseParams, status: 'verification_pending' }));
     }
     try {
@@ -3664,7 +3598,7 @@ async function handleGatewayBrowserCallback(kind, req, res) {
       }
       return res.redirect(302, appendQueryParams(PAYMENT_FAIL_REDIRECT, { ...baseParams, status: result.status || 'failed' }));
     } catch (error) {
-      // Network/verification outage: keep the transaction Pending so IPN can validate it later.
+      
       console.error('[payment] Success callback verification error:', error.message);
       return res.redirect(302, appendQueryParams(PAYMENT_FAIL_REDIRECT, { ...baseParams, status: 'verification_pending' }));
     }
@@ -3713,9 +3647,9 @@ app.post('/api/payments/ipn', gatewayCallbackLimiter, async (req, res) => {
   }
 });
 
-/* ============================================================================
- * 18. CATERING MANAGER DASHBOARD APIs
- * ========================================================================== */
+
+
+
 
 async function getExistingCategoryOrThrow(categoryId) {
   const category = await categories.findOne({ _id: new ObjectId(categoryId) });
@@ -3992,7 +3926,7 @@ app.get('/api/manager/overview', requireAuth, requireRole(ROLES.MANAGER), async 
   });
 });
 
-/* ---------------------------- Manager: Packages --------------------------- */
+
 
 app.get('/api/manager/packages', requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
   const q = parse(managerPackageQuerySchema, req.query);
@@ -4039,8 +3973,8 @@ app.post('/api/manager/packages', formLimiter, requireAuth, requireRole(ROLES.MA
     })),
     additionalInfo: body.additionalInfo || '',
     isPublished: body.isPublished,
-    // isFeatured is admin-only: a manager must not be able to place their own
-    // package on the homepage featured grid or at the top of AI recommendations.
+    
+    
     isFeatured: false,
     isDeleted: false,
     deletedAt: null,
@@ -4073,7 +4007,7 @@ app.patch('/api/manager/packages/:id', formLimiter, requireAuth, requireRole(ROL
   if (body.pricePerPerson !== undefined) update.pricePerPerson = roundMoney(body.pricePerPerson);
   if (body.minGuests !== undefined) update.minGuests = body.minGuests;
   if (body.isPublished !== undefined) update.isPublished = body.isPublished;
-  // body.isFeatured is intentionally ignored: only the admin can feature a package.
+  
 
   if (body.categoryId !== undefined) {
     const category = await getExistingCategoryOrThrow(body.categoryId);
@@ -4115,7 +4049,7 @@ app.patch('/api/manager/packages/:id', formLimiter, requireAuth, requireRole(ROL
 app.delete('/api/manager/packages/:id', requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
   const { id } = parse(idParamSchema, req.params);
   const now = new Date();
-  // Soft delete: existing bookings keep their packageSnapshot and no history is lost.
+  
   const updated = await packagesCol.findOneAndUpdate(
     { _id: new ObjectId(id), managerId: req.user.id, isDeleted: { $ne: true } },
     { $set: { isDeleted: true, isPublished: false, deletedAt: now, updatedAt: now } },
@@ -4196,7 +4130,7 @@ app.delete('/api/manager/packages/:id/items/:itemId', requireAuth, requireRole(R
   return ok(res, await getOneDecoratedPackage(updated, { managerMode: 'none' }));
 });
 
-/* ------------------------ Manager: Booking Requests ----------------------- */
+
 
 app.get('/api/manager/bookings', requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
   const q = parse(managerBookingListQuerySchema, req.query);
@@ -4391,7 +4325,7 @@ app.patch('/api/manager/bookings/:id/status', formLimiter, requireAuth, requireR
   };
   if (body.status === 'Completed') {
     update.$set.completedAt = now;
-    // paymentStatus is deliberately NOT modified here. Only verified payment callbacks may set Paid.
+    
   }
 
   const updated = await bookingsCol.findOneAndUpdate(
@@ -4430,7 +4364,7 @@ app.patch('/api/manager/bookings/:id/status', formLimiter, requireAuth, requireR
   return ok(res, serializeBooking(updated));
 });
 
-/* ------------------------- Manager: Confirmed Events ---------------------- */
+
 
 app.get('/api/manager/events', requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
   const q = parse(eventsQuerySchema, req.query);
@@ -4528,7 +4462,7 @@ app.get('/api/manager/calendar', requireAuth, requireRole(ROLES.MANAGER), async 
   });
 });
 
-/* ------------------------ Manager: Payments & Revenue --------------------- */
+
 
 app.get('/api/manager/payments', requireAuth, requireRole(ROLES.MANAGER), async (req, res) => {
   const q = parse(paymentListQuerySchema, req.query);
@@ -4591,9 +4525,9 @@ app.get('/api/manager/payments/:transactionId', requireAuth, requireRole(ROLES.M
   });
 });
 
-/* ============================================================================
- * 19. ADMIN DASHBOARD APIs
- * ========================================================================== */
+
+
+
 
 app.get('/api/admin/overview', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
   const monthKeys = lastNMonthKeys(12);
@@ -4818,7 +4752,7 @@ app.get('/api/admin/overview', requireAuth, requireRole(ROLES.ADMIN), async (req
   });
 });
 
-/* ------------------------ Admin: Manage Managers -------------------------- */
+
 
 app.get('/api/admin/managers', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
   const q = parse(adminManagerQuerySchema, req.query);
@@ -4959,7 +4893,7 @@ app.post('/api/admin/managers', formLimiter, requireAuth, requireRole(ROLES.ADMI
         },
       },
     );
-    // Do not leave a stray session created by the server-side sign-up call.
+    
     await sessions.deleteMany({ userId });
 
     const profile = await ensureManagerProfile(
@@ -5002,7 +4936,7 @@ app.post('/api/admin/managers', formLimiter, requireAuth, requireRole(ROLES.ADMI
       201,
     );
   } catch (error) {
-    // Compensating cleanup because standalone MongoDB does not support multi-document transactions.
+    
     await Promise.allSettled([
       users.deleteOne({ _id: userId }),
       sessions.deleteMany({ userId }),
@@ -5119,7 +5053,7 @@ app.patch('/api/admin/managers/:id/status', formLimiter, requireAuth, requireRol
   );
 
   if (body.status === 'inactive') {
-    // Deleting auth sessions immediately logs the manager out of BetterAuth too.
+    
     await sessions.deleteMany({ userId: id });
   }
 
@@ -5137,7 +5071,7 @@ app.patch('/api/admin/managers/:id/status', formLimiter, requireAuth, requireRol
   return ok(res, serializeManagerProfile(updated));
 });
 
-/* ------------------------ Admin: Manage Customers ------------------------- */
+
 
 app.get('/api/admin/customers', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
   const q = parse(adminCustomerQuerySchema, req.query);
@@ -5146,7 +5080,7 @@ app.get('/api/admin/customers', requireAuth, requireRole(ROLES.ADMIN), async (re
   if (q.role && q.role !== 'all') {
     pipeline.push({ $match: { role: q.role } });
   } else {
-    // "Everyone" in the admin directory shows the whole platform directory.
+    
     pipeline.push({ $match: { role: { $in: ALL_ROLES } } });
   }
   if (q.search) {
@@ -5300,7 +5234,7 @@ app.patch('/api/admin/customers/:id/role', formLimiter, requireAuth, requireRole
 
   if (oldRole === ROLES.MANAGER && body.role !== ROLES.MANAGER) {
     await managers.updateOne({ userId: id }, { $set: { status: 'inactive', updatedAt: now } });
-    // Hide their catalogue immediately but keep the records for history if re-promoted later.
+    
     await packagesCol.updateMany(
       { managerId: id, isDeleted: { $ne: true } },
       { $set: { isPublished: false, isFeatured: false, updatedAt: now } },
@@ -5325,7 +5259,7 @@ app.patch('/api/admin/customers/:id/role', formLimiter, requireAuth, requireRole
   });
 });
 
-/* ------------------------ Admin: Manage Packages -------------------------- */
+
 
 app.get('/api/admin/packages', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
   const q = parse(adminPackageQuerySchema, req.query);
@@ -5455,7 +5389,7 @@ app.delete('/api/admin/packages/:id', requireAuth, requireRole(ROLES.ADMIN), asy
   });
 });
 
-/* ----------------------- Admin: Manage Categories ------------------------- */
+
 
 app.get('/api/admin/categories', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
   const q = parse(adminCategoryQuerySchema, req.query);
@@ -5543,7 +5477,7 @@ app.delete('/api/admin/categories/:id', requireAuth, requireRole(ROLES.ADMIN), a
   return ok(res, { id, deleted: true });
 });
 
-/* ------------------------ Admin: Manage Bookings -------------------------- */
+
 
 app.get('/api/admin/bookings', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
   const q = parse(adminBookingQuerySchema, req.query);
@@ -5723,7 +5657,7 @@ app.patch('/api/admin/bookings/:id/cancel', formLimiter, requireAuth, requireRol
   return ok(res, serializeBooking(updated));
 });
 
-/* ----------------------- Admin: Manage Transactions ----------------------- */
+
 
 app.get('/api/admin/transactions', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
   const q = parse(adminTransactionQuerySchema, req.query);
@@ -5833,7 +5767,7 @@ app.post('/api/admin/transactions/:transactionId/refund', formLimiter, requireAu
   return ok(res, serializeTransaction(transaction));
 });
 
-/* -------------------- Admin: Partner Applications ------------------------- */
+
 
 app.get('/api/admin/manager-applications', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
   const q = parse(
@@ -5915,7 +5849,7 @@ app.patch('/api/admin/manager-applications/:id/approve', formLimiter, requireAut
       },
     );
   } catch (error) {
-    // Roll back the claim if the account could not be promoted.
+    
     await applicationsCol.updateOne(
       { _id: applicationId, status: 'Approved' },
       { $set: { status: 'Pending', reviewedBy: '', reviewedAt: null, updatedAt: new Date() } },
@@ -6002,7 +5936,7 @@ app.patch('/api/admin/manager-applications/:id/reject', formLimiter, requireAuth
   return ok(res, serializeApplication(updated));
 });
 
-/* ----------------------- Admin: Contact & Newsletter -------------------- */
+
 
 const contactStatusSchema = z.object({
   status: z.preprocess(emptyToUndefined, z.enum(['New', 'Read', 'all']).default('all')),
@@ -6090,7 +6024,7 @@ app.get('/api/admin/newsletter', requireAuth, requireRole(ROLES.ADMIN), async (r
   return ok(res, data, 200, paginationMeta(total, q.page, q.limit));
 });
 
-/* ----------------------- Admin: Reported Booking Issues ------------------- */
+
 
 app.get('/api/admin/reports', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
   const q = parse(
@@ -6185,9 +6119,9 @@ app.patch('/api/admin/reports/:id', formLimiter, requireAuth, requireRole(ROLES.
   });
 });
 
-/* ============================================================================
- * 20. INDEXES, SEEDING, 404/ERROR HANDLERS & SERVER STARTUP
- * ========================================================================== */
+
+
+
 
 async function ensureIndexes() {
   await Promise.all([
@@ -6346,7 +6280,7 @@ async function seedAdminAccount() {
       { _id: userId },
       { $set: { role: ROLES.ADMIN, emailVerified: true, updatedAt: new Date() } },
     );
-    // Remove the session created by server-side signup; the admin will log in normally.
+    
     await sessions.deleteMany({ userId });
     console.log(`[seed] Admin account created: ${ADMIN_EMAIL}`);
   } catch (error) {
@@ -6354,7 +6288,7 @@ async function seedAdminAccount() {
   }
 }
 
-// 404 for every unmatched route (API friendly JSON, never an HTML stack trace).
+
 app.use((req, res) => {
   res.status(404).json({
     success: false,
@@ -6363,8 +6297,8 @@ app.use((req, res) => {
   });
 });
 
-// Central error handler. Internal details and stack traces never reach clients in production.
-// eslint-disable-next-line no-unused-vars
+
+
 app.use((error, req, res, next) => {
   if (res.headersSent) return next(error);
 
