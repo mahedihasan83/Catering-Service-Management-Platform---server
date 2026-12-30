@@ -33,7 +33,7 @@ The entire server implementation lives in **one file: `index.js`** (by design). 
 | Web framework | `express` 5 | REST API, middleware, routing |
 | Database | `mongodb` native driver (MongoDB / MongoDB Atlas) | Persistence, indexes, aggregations |
 | Authentication | `better-auth` + `@better-auth/mongo-adapter` | Email/password + optional Google OAuth, sessions, JWT plugin |
-| Token verification | `jose` | Verifies BetterAuth-issued JWTs against the server's own JWKS endpoint |
+| Token verification | `jose` | Verifies BetterAuth-issued JWTs against the client's JWKS endpoint (`<CLIENT_URL>/api/auth/jwks`) |
 | Validation | `zod` | Request body/query/params validation and sanitisation |
 | Security | `helmet`, `cors`, `express-rate-limit` | Security headers, CORS allow-list, abuse protection |
 | Payments | **SSLCommerz** (sandbox/live) via native `fetch` | Hosted checkout, server-side validation, IPN & browser callbacks |
@@ -205,7 +205,7 @@ Indexes are created automatically (unique emails, unique category slug, unique t
    - `GET /api/auth/token` — returns `{ token }` for the current session cookie.
    - `GET /api/auth/jwks` — public keys used to verify JWT signatures.
 3. Protected API calls send `Authorization: Bearer <token>`.
-4. The server verifies the JWT with `jose` against the BetterAuth JWKS (issuer & audience = `BETTER_AUTH_URL`), then **reloads the user and role from MongoDB** on every request. Role changes take effect immediately, even if an old JWT contains an older role claim.
+4. The server verifies the JWT with `jose` against the BetterAuth JWKS hosted by the Next.js client (`<CLIENT_URL>/api/auth/jwks`; issuer & audience = `CLIENT_URL`), then **reloads the user and role from MongoDB** on every request. Role changes take effect immediately, even if an old JWT contains an older role claim.
 5. Manager routes additionally require an **active** manager profile. `manager`-role users with an inactive profile receive `403`.
 6. Passwords must be 8–128 characters and include at least one uppercase letter, one lowercase letter and one number (enforced at sign-up, manager creation and admin seed).
 
@@ -433,8 +433,9 @@ Copy `.env.example` to `.env` and fill in values. **Never commit `.env`.** In pr
 | `DISABLE_RATE_LIMIT` | No | `true` disables rate limiters (only for local load testing). |
 | `MONGODB_URI` | **Yes** | MongoDB / Atlas connection string, e.g. `mongodb+srv://user:pass@cluster.mongodb.net/caterpro`. |
 | `MONGODB_DB_NAME` | No | Overrides the database name in the URI. |
+| `MONGODB_DNS_SERVERS` | No | Comma-separated DNS resolvers (e.g. `8.8.8.8,1.1.1.1`) used for `mongodb+srv://` SRV/TXT lookups when the OS resolver refuses them. |
 | `BETTER_AUTH_SECRET` | **Yes** | Random secret, at least 32 characters. Generate with `node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"`. |
-| `BETTER_AUTH_URL` | **Yes (prod)** | Public origin of this API server, no trailing slash, e.g. `https://caterpro-api.onrender.com`. Local fallback `http://localhost:<PORT>`. |
+| `BETTER_AUTH_URL` | **Yes (prod)** | Public origin of this API server, no trailing slash, e.g. `https://caterpro-api.onrender.com`. Local fallback `http://localhost:<PORT>`. JWT verification itself uses `CLIENT_URL` (where the Next.js client hosts BetterAuth). |
 | `SERVER_URL` | Recommended | Public URL used in upload links, payment callbacks and emails; defaults to `BETTER_AUTH_URL`. |
 | `JWT_EXPIRATION` | No | Bearer token lifetime (default `15m`; BetterAuth session lifetime is 7 days). |
 | `CLIENT_URL` | **Yes (prod)** | Primary frontend origin used for CORS, OAuth redirects, email links and payment result pages. Local dev fallback `http://localhost:3000`. |
@@ -453,7 +454,7 @@ Copy `.env.example` to `.env` and fill in values. **Never commit `.env`.** In pr
 | `PAYMENT_FAIL_REDIRECT_URL` | No | Frontend result page for failed payment (default `<CLIENT_URL>/payment/failed`). |
 | `PAYMENT_CANCEL_REDIRECT_URL` | No | Frontend result page for cancelled payment (default `<CLIENT_URL>/payment/cancel`). |
 | `GEMINI_API_KEY` | Optional | Google AI Studio API key. Unset → `/api/ai/chat` returns a clear `503`. |
-| `GEMINI_MODEL` | No | Gemini model name (default `gemini-2.5-flash`). |
+| `GEMINI_MODEL` | No | Gemini model name (default `gemini-3.5-flash-lite`). |
 | `GEMINI_API_BASE_URL` | Advanced only | Overrides the Gemini API base URL (testing/mock). Leave unset for Google's official endpoint. |
 | `CLOUDINARY_CLOUD_NAME` | Optional | Cloudinary cloud name. All three Cloudinary values are needed to enable Cloudinary; otherwise uploads use local disk. |
 | `CLOUDINARY_API_KEY` | Optional | Cloudinary API key. |
@@ -599,18 +600,18 @@ TRUST_PROXY_HOPS=1
 ### 3. Frontend integration
 
 - API base URL: `https://<your-api-domain>/api`
-- Auth endpoints are under `https://<your-api-domain>/api/auth/*`.
+- The Next.js client hosts BetterAuth at `https://<your-frontend-domain>/api/auth/*` and publishes its JWKS at `/api/auth/jwks`.
 - Frontend flow:
-  1. `POST /api/auth/sign-in/email` (with credentials/cookies enabled) or Google social sign-in.
+  1. `POST /api/auth/sign-in/email` (with credentials/cookies enabled) or Google social sign-in on the Next.js origin.
   2. `GET /api/auth/token` with the session cookie to obtain a JWT.
-  3. Send `Authorization: Bearer <JWT>` on every API call; refresh by requesting a new token before `JWT_EXPIRATION` lapses.
-- Configure the frontend's API URL to your deployed server URL. (The placeholder live URL near the top of this README should be updated after deploy.)
+  3. Send `Authorization: Bearer <JWT>` on every API call; refresh by requesting a new token before it expires.
+- Configure the frontend's API URL (`NEXT_PUBLIC_API_URL`) to your deployed server URL, and this server's `CLIENT_URL` to the deployed Next.js origin. (The placeholder live URL near the top of this README should be updated after deploy.)
 
 ### 4. Google OAuth (optional)
 
 - In Google Cloud Console → APIs & Services → Credentials, create an OAuth 2.0 Client ID (Web application).
 - Authorized JavaScript origin: your frontend origin, e.g. `https://<your-frontend-domain>`.
-- Authorized redirect URI: `<BETTER_AUTH_URL>/api/auth/callback/google`, e.g. `https://<your-api-domain>/api/auth/callback/google`.
+- Authorized redirect URI: `<CLIENT_URL>/api/auth/callback/google`, e.g. `https://<your-frontend-domain>/api/auth/callback/google` (and `http://localhost:3000/api/auth/callback/google` for local development).
 - Set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. With either missing, Google login stays disabled.
 
 ### 5. SSLCommerz (payments)
@@ -630,7 +631,7 @@ TRUST_PROXY_HOPS=1
 ### 6. Gemini AI (optional)
 
 - Create an API key at https://aistudio.google.com/apikey.
-- Set `GEMINI_API_KEY` and optionally `GEMINI_MODEL` (default `gemini-2.5-flash`).
+- Set `GEMINI_API_KEY` and optionally `GEMINI_MODEL` (default `gemini-3.5-flash-lite`).
 - Leave `GEMINI_API_BASE_URL` unset in production.
 - Without a key the rest of the API works; `/api/ai/chat` returns `503`.
 
