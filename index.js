@@ -104,8 +104,8 @@ const CLIENT_ORIGINS = new Set([
 const TRUST_PROXY_HOPS = Number(process.env.TRUST_PROXY_HOPS ?? 1);
 const DISABLE_RATE_LIMIT = String(process.env.DISABLE_RATE_LIMIT || '').toLowerCase() === 'true';
 
-const UPLOADS_DIR = path.join(__dirname, 'uploads');
-fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+const IS_VERCEL = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+const UPLOADS_DIR = IS_VERCEL ? path.join('/tmp', 'caterpro-uploads') : path.join(__dirname, 'uploads');
 
 const ADMIN_EMAIL = String(process.env.ADMIN_EMAIL || '').trim().toLowerCase();
 const ADMIN_PASSWORD = String(process.env.ADMIN_PASSWORD || '');
@@ -170,15 +170,7 @@ const mongoClient = new MongoClient(MONGODB_URI, {
   retryWrites: true,
 });
 
-try {
-  await mongoClient.connect();
-} catch (error) {
-  console.error('[startup] Could not connect to MongoDB:', error.message);
-  process.exit(1);
-}
-
 const db = process.env.MONGODB_DB_NAME ? mongoClient.db(process.env.MONGODB_DB_NAME) : mongoClient.db();
-await db.command({ ping: 1 });
 
 
 const users = db.collection('user');
@@ -1276,6 +1268,16 @@ app.use((req, res, next) => {
   next();
 });
 
+app.use(async (req, res, next) => {
+  try {
+    await initializeApp();
+    next();
+  } catch (error) {
+    console.error('[startup] Request initialization failed:', error?.message || error);
+    next(new ApiError(503, 'Server is temporarily unavailable. Please try again shortly.'));
+  }
+});
+
 app.use(
   helmet({
     contentSecurityPolicy: false, 
@@ -1898,6 +1900,7 @@ app.post('/api/uploads/image', formLimiter, requireAuth, upload.single('image'),
 
   const extension = MIME_EXTENSION[detectedType] || '.jpg';
   const filename = `${Date.now()}-${crypto.randomUUID()}${extension}`;
+  await fs.promises.mkdir(UPLOADS_DIR, { recursive: true });
   await fs.promises.writeFile(path.join(UPLOADS_DIR, filename), req.file.buffer);
   return ok(res, { url: `${SERVER_URL}/uploads/${filename}`, publicId: filename, provider: 'local' }, 201);
 });
@@ -6350,69 +6353,96 @@ app.use((error, req, res, next) => {
   });
 });
 
-let httpServer = null;
-
-try {
-  await ensureIndexes();
-  await seedDefaultCategories();
-  await seedAdminAccount();
-} catch (error) {
-  console.error('[startup] Initialization failed:', error.message);
-  await mongoClient.close().catch(() => {});
-  process.exit(1);
+let initializationPromise = null;
+function initializeApp() {
+  if (!initializationPromise) {
+    initializationPromise = (async () => {
+      await mongoClient.connect();
+      await db.command({ ping: 1 });
+      await ensureIndexes();
+      await seedDefaultCategories();
+      await seedAdminAccount();
+    })().catch((error) => {
+      initializationPromise = null;
+      throw error;
+    });
+  }
+  return initializationPromise;
 }
 
-httpServer = app.listen(PORT, () => {
-  console.log('------------------------------------------------------------');
-  console.log(`[startup] CaterPro API is listening on port ${PORT}`);
-  console.log(`[startup] Environment: ${NODE_ENV}`);
-  console.log(`[startup] Public API URL: ${SERVER_URL}`);
-  console.log(`[startup] Auth issuer / JWKS origin: ${AUTH_ISSUER_URL}`);
-  console.log(`[startup] Allowed client origins: ${[...CLIENT_ORIGINS].join(', ')}`);
-  console.log(`[startup] Auth: BetterAuth + JWT (${JWT_EXPIRATION}) | Google OAuth: ${GOOGLE_ENABLED ? 'enabled' : 'disabled'}`);
-  console.log(
-    `[startup] Payment gateway: ${PAYMENT_CONFIGURED ? (SSL_SANDBOX ? 'SSLCommerz sandbox' : 'SSLCommerz LIVE') : 'not configured'}`,
-  );
-  console.log(`[startup] AI assistant: ${GEMINI_API_KEY ? `Gemini (${GEMINI_MODEL})` : 'not configured'}`);
-  console.log(
-    `[startup] Image uploads: ${CLOUDINARY_ENABLED ? 'Cloudinary' : 'local disk fallback (configure Cloudinary for durable production uploads)'}`,
-  );
-  console.log(`[startup] Email notifications: ${SMTP_ENABLED ? 'SMTP enabled' : 'disabled'}`);
-  console.log('------------------------------------------------------------');
-});
+let httpServer = null;
 
-httpServer.on('error', (error) => {
-  console.error('[startup] HTTP server error:', error.message);
-});
+if (!IS_VERCEL) {
+  initializeApp()
+    .then(() => {
+      httpServer = app.listen(PORT, () => {
+        console.log('------------------------------------------------------------');
+        console.log(`[startup] CaterPro API is listening on port ${PORT}`);
+        console.log(`[startup] Environment: ${NODE_ENV}`);
+        console.log(`[startup] Public API URL: ${SERVER_URL}`);
+        console.log(`[startup] Auth issuer / JWKS origin: ${AUTH_ISSUER_URL}`);
+        console.log(`[startup] Allowed client origins: ${[...CLIENT_ORIGINS].join(', ')}`);
+        console.log(`[startup] Auth: BetterAuth + JWT (${JWT_EXPIRATION}) | Google OAuth: ${GOOGLE_ENABLED ? 'enabled' : 'disabled'}`);
+        console.log(
+          `[startup] Payment gateway: ${PAYMENT_CONFIGURED ? (SSL_SANDBOX ? 'SSLCommerz sandbox' : 'SSLCommerz LIVE') : 'not configured'}`,
+        );
+        console.log(`[startup] AI assistant: ${GEMINI_API_KEY ? `Gemini (${GEMINI_MODEL})` : 'not configured'}`);
+        console.log(
+          `[startup] Image uploads: ${CLOUDINARY_ENABLED ? 'Cloudinary' : 'local disk fallback (configure Cloudinary for durable production uploads)'}`,
+        );
+        console.log(`[startup] Email notifications: ${SMTP_ENABLED ? 'SMTP enabled' : 'disabled'}`);
+        console.log('------------------------------------------------------------');
+      });
 
-let shuttingDown = false;
-async function shutdown(signal) {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  console.log(`[shutdown] ${signal} received. Closing HTTP server and MongoDB connection...`);
-  const forceTimer = setTimeout(() => {
-    console.error('[shutdown] Forced exit after timeout.');
-    process.exit(1);
-  }, 10000);
-  forceTimer.unref();
+      httpServer.on('error', (error) => {
+        console.error('[startup] HTTP server error:', error.message);
+      });
+    })
+    .catch((error) => {
+      console.error('[startup] Initialization failed:', error.message);
+      mongoClient
+        .close()
+        .catch(() => {})
+        .finally(() => process.exit(1));
+    });
 
-  httpServer.close(async (error) => {
-    if (error) console.error('[shutdown] Error while closing HTTP server:', error.message);
-    try {
-      await mongoClient.close();
-    } catch (closeError) {
-      console.error('[shutdown] Error while closing MongoDB connection:', closeError.message);
+  let shuttingDown = false;
+  async function shutdown(signal) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[shutdown] ${signal} received. Closing HTTP server and MongoDB connection...`);
+    const forceTimer = setTimeout(() => {
+      console.error('[shutdown] Forced exit after timeout.');
+      process.exit(1);
+    }, 10000);
+    forceTimer.unref();
+
+    if (!httpServer) {
+      await mongoClient.close().catch(() => {});
+      process.exit(0);
     }
-    process.exit(0);
+
+    httpServer.close(async (error) => {
+      if (error) console.error('[shutdown] Error while closing HTTP server:', error.message);
+      try {
+        await mongoClient.close();
+      } catch (closeError) {
+        console.error('[shutdown] Error while closing MongoDB connection:', closeError.message);
+      }
+      process.exit(0);
+    });
+  }
+
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('unhandledRejection', (reason) => {
+    console.error('[process] Unhandled promise rejection:', reason?.stack || reason);
+  });
+  process.on('uncaughtException', (error) => {
+    console.error('[process] Uncaught exception:', error);
+    shutdown('uncaughtException');
   });
 }
 
-process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('SIGTERM', () => shutdown('SIGTERM'));
-process.on('unhandledRejection', (reason) => {
-  console.error('[process] Unhandled promise rejection:', reason?.stack || reason);
-});
-process.on('uncaughtException', (error) => {
-  console.error('[process] Uncaught exception:', error);
-  shutdown('uncaughtException');
-});
+export default app;
+export { app, initializeApp };
