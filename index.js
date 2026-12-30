@@ -35,6 +35,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setServers as setDnsServers } from 'node:dns';
+import { setServers as setDnsPromisesServers } from 'node:dns/promises';
 import { isIP } from 'node:net';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -81,6 +82,9 @@ if (MONGODB_DNS_SERVERS.length) {
     throw new Error('MONGODB_DNS_SERVERS must be a comma-separated list of DNS server IP addresses (e.g. 8.8.8.8,1.1.1.1).');
   }
   setDnsServers(MONGODB_DNS_SERVERS);
+  // MongoDB's driver resolves SRV/TXT records via node:dns/promises, which keeps
+  // a separate resolver list. Configure both so Atlas lookups use the same DNS.
+  setDnsPromisesServers(MONGODB_DNS_SERVERS);
 }
 
 const BETTER_AUTH_SECRET = String(process.env.BETTER_AUTH_SECRET || '').trim();
@@ -91,7 +95,7 @@ if (BETTER_AUTH_SECRET.length < 32) {
 let APP_URL = normalizeOrigin(process.env.BETTER_AUTH_URL || `http://localhost:${PORT}`);
 // Be forgiving if someone pastes ".../api/auth" as the auth URL.
 if (APP_URL.endsWith('/api/auth')) {
-  console.warn('[config] BETTER_AUTH_URL should be the server origin (without /api/auth). Normalizing it.');
+  console.warn('[config] BETTER_AUTH_URL should be an origin (without /api/auth). Normalizing it.');
   APP_URL = APP_URL.slice(0, -'/api/auth'.length);
 }
 assertHttpUrl(APP_URL, 'BETTER_AUTH_URL');
@@ -151,7 +155,7 @@ const PAYMENT_CANCEL_REDIRECT = normalizeOrigin(process.env.PAYMENT_CANCEL_REDIR
 
 // Gemini AI.
 const GEMINI_API_KEY = String(process.env.GEMINI_API_KEY || '').trim();
-const GEMINI_MODEL = (String(process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim().replace(/[^a-zA-Z0-9._-]/g, '')) || 'gemini-2.5-flash';
+const GEMINI_MODEL = (String(process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim().replace(/[^a-zA-Z0-9._-]/g, '')) || 'gemini-3.5-flash-lite';
 // Advanced / testing override. Leave unset to use Google's official Generative Language API.
 const GEMINI_API_BASE_URL = normalizeOrigin(process.env.GEMINI_API_BASE_URL || 'https://generativelanguage.googleapis.com');
 
@@ -622,6 +626,27 @@ const refundSchema = z.object({
   gatewayReference: z.string().trim().max(120).optional().default(''),
 });
 
+const bookingFlagSchema = z
+  .object({
+    flagged: z.boolean(),
+    reason: z.string().trim().max(300).optional().default(''),
+    note: z.string().trim().max(500).optional().default(''),
+  })
+  .superRefine((data, ctx) => {
+    if (data.flagged && data.reason.length < 3) {
+      ctx.addIssue({ code: 'custom', path: ['reason'], message: 'A reason (at least 3 characters) is required to flag a booking.' });
+    }
+  });
+
+const paymentVerifySchema = z
+  .object({
+    bookingId: objectIdString.optional(),
+    transactionId: z.string().trim().min(3).max(100).optional(),
+  })
+  .refine((data) => Boolean(data.bookingId || data.transactionId), {
+    message: 'bookingId or transactionId is required.',
+  });
+
 // Public package list (Challenge 1: DB-level search + filter + sort + pagination).
 const publicPackageQuerySchema = z.object({
   search: optionalQueryString(100),
@@ -687,6 +712,7 @@ const adminBookingQuerySchema = z.object({
   status: z.preprocess(emptyToUndefined, z.enum([...BOOKING_STATUSES, 'all']).optional()),
   paymentStatus: z.preprocess(emptyToUndefined, z.enum([...PAYMENT_STATUSES, 'all']).optional()),
   managerId: optionalQueryString(80),
+  flagged: z.preprocess(emptyToUndefined, z.enum(['true', 'false']).optional()),
   eventDateFrom: optionalDateQuery,
   eventDateTo: optionalDateQuery,
   sort: z.preprocess(emptyToUndefined, z.enum(BOOKING_SORTS).default('newest')),
@@ -696,6 +722,7 @@ const adminBookingQuerySchema = z.object({
 
 const adminCustomerQuerySchema = z.object({
   search: optionalQueryString(100),
+  role: z.preprocess(emptyToUndefined, z.enum([...ALL_ROLES, 'all']).optional()),
   page: pageSchema,
   limit: limitSchema(10, 50),
 });
@@ -858,13 +885,18 @@ const auth = betterAuth({
  * 6. AUTH MIDDLEWARE (Bearer JWT verified with BetterAuth JWKS; role from DB)
  * ========================================================================== */
 
-const JWKS = createRemoteJWKSet(new URL(`${APP_URL}/api/auth/jwks`));
+// The Next.js client hosts the BetterAuth endpoints used by the browser
+// (`<CLIENT_URL>/api/auth/*`) and signs the JWTs with that origin as issuer and
+// audience. Verify against the client's JWKS so the two apps stay aligned even
+// when this API is deployed on a different origin.
+const AUTH_ISSUER_URL = PRIMARY_CLIENT_URL;
+const JWKS = createRemoteJWKSet(new URL(`${AUTH_ISSUER_URL}/api/auth/jwks`));
 
 async function verifyJwt(token) {
   try {
     const { payload } = await jwtVerify(token, JWKS, {
-      issuer: APP_URL,
-      audience: APP_URL,
+      issuer: AUTH_ISSUER_URL,
+      audience: AUTH_ISSUER_URL,
     });
     return payload;
   } catch (error) {
@@ -1138,6 +1170,10 @@ function serializeBooking(doc, extras = {}) {
     completedAt: doc.completedAt || null,
     paidAt: doc.paidAt || null,
     refundedAt: doc.refundedAt || null,
+    flagged: Boolean(doc.flagged),
+    flagReason: doc.flagReason || '',
+    flaggedAt: doc.flaggedAt || null,
+    flaggedBy: doc.flaggedBy || '',
     statusHistory: Array.isArray(doc.statusHistory) ? doc.statusHistory : [],
     createdAt: doc.createdAt || null,
     updatedAt: doc.updatedAt || null,
@@ -3535,6 +3571,65 @@ app.post('/api/payments/initiate', paymentLimiter, requireAuth, requireRole(ROLE
   );
 });
 
+// Authenticated customer payment status lookup for the payment result page.
+// It never trusts browser-supplied gateway parameters: status is read from the
+// server-side records that only verified callbacks/IPN can update.
+app.post('/api/payments/verify', requireAuth, requireRole(ROLES.CUSTOMER), async (req, res) => {
+  const body = parse(paymentVerifySchema, req.body);
+
+  let transaction = null;
+  if (body.transactionId) {
+    transaction = await transactionsCol.findOne({ transactionId: body.transactionId, customerId: req.user.id });
+  }
+  if (!transaction && body.bookingId) {
+    transaction = await transactionsCol.findOne(
+      { bookingId: new ObjectId(body.bookingId), customerId: req.user.id },
+      { sort: { createdAt: -1 } },
+    );
+  }
+
+  const bookingId = transaction ? transaction.bookingId : body.bookingId ? new ObjectId(body.bookingId) : null;
+  if (!bookingId) throw new ApiError(404, 'Payment or booking not found.');
+  const booking = await bookingsCol.findOne({ _id: bookingId, customerId: req.user.id });
+  if (!booking) throw new ApiError(404, 'Booking not found.');
+
+  const [relatedDocs, review] = await Promise.all([
+    transaction
+      ? [transaction]
+      : transactionsCol.find({ bookingId: booking._id }).sort({ createdAt: -1 }).toArray(),
+    reviewsCol.findOne({ bookingId: booking._id }),
+  ]);
+  const latest = transaction || relatedDocs[0] || null;
+  const statusMap = { Paid: 'paid', Pending: 'pending', Failed: 'failed', Cancelled: 'cancelled', Refunded: 'refunded' };
+  const status =
+    booking.paymentStatus === 'Paid'
+      ? 'paid'
+      : latest
+        ? statusMap[latest.status] || String(latest.status || 'pending').toLowerCase()
+        : String(booking.paymentStatus || 'unpaid').toLowerCase();
+
+  const messages = {
+    paid: 'Your payment has been verified by the gateway and recorded on this booking.',
+    pending: 'The payment is still being confirmed by the gateway. Please check again in a moment.',
+    failed: 'The payment attempt failed and no money was taken. You can safely try paying again.',
+    cancelled: 'The payment was cancelled before completion. No money was taken.',
+    refunded: 'This payment has been recorded as refunded.',
+  };
+
+  return ok(res, {
+    status,
+    transaction: latest ? serializeTransaction(latest) : null,
+    message: messages[status] || 'Payment status is not finalised yet.',
+    booking: serializeBooking(booking, {
+      canCancel: booking.status === 'Pending',
+      canPay: booking.status === 'Completed' && !['Paid', 'Refunded'].includes(booking.paymentStatus),
+      canReview: booking.status === 'Completed' && booking.paymentStatus === 'Paid' && !review,
+      hasReview: Boolean(review),
+      transactions: relatedDocs.map(serializeTransaction),
+    }),
+  });
+});
+
 async function handleGatewayBrowserCallback(kind, req, res) {
   const data = req.body && typeof req.body === 'object' ? req.body : {};
   const tranId = typeof data.tran_id === 'string' ? data.tran_id.trim() : '';
@@ -5047,14 +5142,18 @@ app.patch('/api/admin/managers/:id/status', formLimiter, requireAuth, requireRol
 app.get('/api/admin/customers', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
   const q = parse(adminCustomerQuerySchema, req.query);
   const skip = (q.page - 1) * q.limit;
-  const pipeline = [{ $match: { role: ROLES.CUSTOMER } }];
+  const pipeline = [];
+  if (q.role && q.role !== 'all') {
+    pipeline.push({ $match: { role: q.role } });
+  } else {
+    // "Everyone" in the admin directory shows the whole platform directory.
+    pipeline.push({ $match: { role: { $in: ALL_ROLES } } });
+  }
   if (q.search) {
+    const rx = { $regex: escapeRegex(q.search), $options: 'i' };
     pipeline.push({
       $match: {
-        $or: [
-          { name: { $regex: escapeRegex(q.search), $options: 'i' } },
-          { email: { $regex: escapeRegex(q.search), $options: 'i' } },
-        ],
+        $or: [{ name: rx }, { email: rx }, { phone: rx }],
       },
     });
   }
@@ -5232,7 +5331,10 @@ app.get('/api/admin/packages', requireAuth, requireRole(ROLES.ADMIN), async (req
   const q = parse(adminPackageQuerySchema, req.query);
   const filter = {};
   if (q.includeDeleted !== 'true') filter.isDeleted = { $ne: true };
-  if (q.search) filter.name = { $regex: escapeRegex(q.search), $options: 'i' };
+  if (q.search) {
+    const rx = { $regex: escapeRegex(q.search), $options: 'i' };
+    filter.$or = [{ name: rx }, { description: rx }];
+  }
   if (q.managerId) filter.managerId = q.managerId;
   if (q.isPublished !== undefined) filter.isPublished = q.isPublished === 'true';
   if (q.category) {
@@ -5447,6 +5549,8 @@ app.get('/api/admin/bookings', requireAuth, requireRole(ROLES.ADMIN), async (req
   const q = parse(adminBookingQuerySchema, req.query);
   const filter = bookingFilterFromQuery(q, {});
   if (q.managerId) filter.managerId = q.managerId;
+  if (q.flagged === 'true') filter.flagged = true;
+  else if (q.flagged === 'false') filter.flagged = { $ne: true };
   const eventDateRange = parseDateRange(q.eventDateFrom, q.eventDateTo);
   if (eventDateRange) filter.eventDate = eventDateRange;
 
@@ -5456,9 +5560,67 @@ app.get('/api/admin/bookings', requireAuth, requireRole(ROLES.ADMIN), async (req
     bookingsCol.countDocuments(filter),
   ]);
 
-  return ok(res, docs.map((booking) => serializeBooking(booking)), 200, {
-    pagination: paginationMeta(total, q.page, q.limit),
-  });
+  return ok(
+    res,
+    docs.map((booking) => serializeBooking(booking, { adminNote: booking.adminNote || '' })),
+    200,
+    {
+      pagination: paginationMeta(total, q.page, q.limit),
+    },
+  );
+});
+
+app.patch('/api/admin/bookings/:id/flag', formLimiter, requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const body = parse(bookingFlagSchema, req.body);
+  const now = new Date();
+
+  const setFields = body.flagged
+    ? {
+        flagged: true,
+        flagReason: body.reason,
+        flaggedAt: now,
+        flaggedBy: req.user.id,
+        ...(body.note ? { adminNote: body.note } : {}),
+        updatedAt: now,
+      }
+    : {
+        flagged: false,
+        flagReason: '',
+        flaggedAt: null,
+        flaggedBy: '',
+        updatedAt: now,
+      };
+
+  const updated = await bookingsCol.findOneAndUpdate(
+    { _id: new ObjectId(id) },
+    {
+      $set: setFields,
+      $push: {
+        statusHistory: {
+          status: 'FlagUpdated',
+          changedBy: 'admin',
+          changedById: req.user.id,
+          changedAt: now,
+          note: body.flagged ? `Booking flagged for review: ${body.reason}` : 'Admin review flag removed',
+        },
+      },
+    },
+    { returnDocument: 'after' },
+  );
+  if (!updated) throw new ApiError(404, 'Booking not found.');
+
+  if (body.flagged) {
+    await notify({
+      userId: updated.managerId,
+      type: 'booking_flagged',
+      title: 'Booking flagged for admin review',
+      message: `Booking ${updated.bookingCode} was flagged for review by a platform admin.`,
+      link: `/dashboard/manager/bookings/${id}`,
+    });
+  }
+
+  return ok(res, serializeBooking(updated, { adminNote: updated.adminNote || '' }));
 });
 
 app.get('/api/admin/bookings/:id', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
@@ -5488,6 +5650,7 @@ app.get('/api/admin/bookings/:id', requireAuth, requireRole(ROLES.ADMIN), async 
         resolvedAt: report.resolvedAt || null,
         createdAt: report.createdAt || null,
       })),
+      adminNote: booking.adminNote || '',
       canAdminCancel: booking.paymentStatus !== 'Paid' && ACTIVE_BOOKING_STATUSES.includes(booking.status),
     }),
   );
@@ -6269,7 +6432,8 @@ httpServer = app.listen(PORT, () => {
   console.log('------------------------------------------------------------');
   console.log(`[startup] CaterPro API is listening on port ${PORT}`);
   console.log(`[startup] Environment: ${NODE_ENV}`);
-  console.log(`[startup] Public API URL: ${APP_URL}`);
+  console.log(`[startup] Public API URL: ${SERVER_URL}`);
+  console.log(`[startup] Auth issuer / JWKS origin: ${AUTH_ISSUER_URL}`);
   console.log(`[startup] Allowed client origins: ${[...CLIENT_ORIGINS].join(', ')}`);
   console.log(`[startup] Auth: BetterAuth + JWT (${JWT_EXPIRATION}) | Google OAuth: ${GOOGLE_ENABLED ? 'enabled' : 'disabled'}`);
   console.log(
