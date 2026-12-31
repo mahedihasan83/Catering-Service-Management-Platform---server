@@ -62,9 +62,11 @@ if (MONGODB_DNS_SERVERS.length) {
   if (invalidDnsServers.length) {
     throw new Error('MONGODB_DNS_SERVERS must be a comma-separated list of DNS server IP addresses (e.g. 8.8.8.8,1.1.1.1).');
   }
-  setDnsServers(MONGODB_DNS_SERVERS);
+  if (!process.env.VERCEL && !process.env.VERCEL_ENV) {
+    setDnsServers(MONGODB_DNS_SERVERS);
 
-  setDnsPromisesServers(MONGODB_DNS_SERVERS);
+    setDnsPromisesServers(MONGODB_DNS_SERVERS);
+  }
 }
 
 const BETTER_AUTH_SECRET = String(process.env.BETTER_AUTH_SECRET || '').trim();
