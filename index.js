@@ -5590,6 +5590,7 @@ app.get('/api/admin/bookings/:id', requireAuth, requireRole(ROLES.ADMIN), async 
         createdAt: report.createdAt || null,
       })),
       adminNote: booking.adminNote || '',
+      allowedNextStatuses: nextStatusesFor(booking),
       canAdminCancel: booking.paymentStatus !== 'Paid' && ACTIVE_BOOKING_STATUSES.includes(booking.status),
     }),
   );
@@ -5660,6 +5661,152 @@ app.patch('/api/admin/bookings/:id/cancel', formLimiter, requireAuth, requireRol
   ]);
 
   return ok(res, serializeBooking(updated));
+});
+
+app.patch('/api/admin/bookings/:id/accept', formLimiter, requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const bookingId = new ObjectId(id);
+  const booking = await bookingsCol.findOne({ _id: bookingId });
+  if (!booking) throw new ApiError(404, 'Booking not found.');
+  if (booking.status !== 'Pending') {
+    throw new ApiError(409, `Only pending booking requests can be accepted. This booking is ${booking.status}.`);
+  }
+
+  const now = new Date();
+  const updated = await bookingsCol.findOneAndUpdate(
+    { _id: bookingId, status: 'Pending' },
+    {
+      $set: { status: 'Confirmed', acceptedAt: now, updatedAt: now },
+      $push: {
+        statusHistory: {
+          status: 'Confirmed',
+          changedBy: 'admin',
+          changedById: req.user.id,
+          changedAt: now,
+          note: 'Booking request accepted by platform admin',
+        },
+      },
+    },
+    { returnDocument: 'after' },
+  );
+  if (!updated) throw new ApiError(409, 'This booking request has already been processed.');
+
+  const dateText = new Date(updated.eventDate).toLocaleDateString('en-GB', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+  await notify({
+    userId: updated.customerId,
+    type: 'booking_accepted',
+    title: 'Booking request accepted',
+    message: `${updated.managerBusinessName || 'Your catering manager'} accepted booking ${updated.bookingCode} for ${dateText}. No payment is required yet.`,
+    link: `/dashboard/customer/bookings/${bookingId}`,
+  });
+  if (updated.managerId) {
+    await notify({
+      userId: updated.managerId,
+      type: 'booking_accepted',
+      title: 'Booking confirmed by admin',
+      message: `Booking ${updated.bookingCode} for ${updated.customerName || 'the customer'} was accepted by a platform admin. Please prepare for the event.`,
+      link: `/dashboard/manager/bookings/${bookingId}`,
+    });
+  }
+  queueEmail({
+    to: updated.customerEmail,
+    subject: `Booking ${updated.bookingCode} accepted — CaterPro`,
+    text: `Good news! ${updated.managerBusinessName || 'Your catering manager'} accepted your booking request for ${updated.packageSnapshot?.packageName || 'your catering package'} on ${dateText}. No payment is required at this stage.`,
+    html: emailLayout(
+      'Your booking request was accepted',
+      [
+        `Hello ${updated.customerName || 'there'},`,
+        `${updated.managerBusinessName || 'Your catering manager'} accepted your booking request for "${updated.packageSnapshot?.packageName || 'your catering package'}".`,
+        `Event date: ${dateText}`,
+        `Booking code: ${updated.bookingCode}`,
+        'Your booking is now Confirmed. No payment is required at this stage — you will pay the full amount only after the event is completed.',
+      ],
+      `/dashboard/customer/bookings/${bookingId}`,
+    ),
+  });
+
+  return ok(res, serializeBooking(updated, { allowedNextStatuses: nextStatusesFor(updated) }));
+});
+
+app.patch('/api/admin/bookings/:id/status', formLimiter, requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const { id } = parse(idParamSchema, req.params);
+  const body = parse(progressBookingSchema, req.body);
+  const bookingId = new ObjectId(id);
+  const booking = await bookingsCol.findOne({ _id: bookingId });
+  if (!booking) throw new ApiError(404, 'Booking not found.');
+
+  if (booking.status === body.status) {
+    throw new ApiError(400, `This booking is already marked as ${body.status}.`);
+  }
+  const expectedNext = NEXT_EVENT_STATUS[booking.status];
+  if (!expectedNext) {
+    throw new ApiError(
+      409,
+      `Event progress cannot be updated from "${booking.status}". Only Confirmed bookings move through Preparation, In Progress and Completed.`,
+    );
+  }
+  if (body.status !== expectedNext) {
+    throw new ApiError(409, `Invalid status transition: ${booking.status} → ${body.status}. The next allowed status is ${expectedNext}.`);
+  }
+
+  const now = new Date();
+  const update = {
+    $set: { status: body.status, updatedAt: now },
+    $push: {
+      statusHistory: {
+        status: body.status,
+        changedBy: 'admin',
+        changedById: req.user.id,
+        changedAt: now,
+        note:
+          body.status === 'Completed'
+            ? 'Catering service completed by admin. Customer can now pay the full amount.'
+            : `Event moved to ${body.status} by admin`,
+      },
+    },
+  };
+  if (body.status === 'Completed') {
+    update.$set.completedAt = now;
+  }
+
+  const updated = await bookingsCol.findOneAndUpdate(
+    { _id: bookingId, status: booking.status },
+    update,
+    { returnDocument: 'after' },
+  );
+  if (!updated) throw new ApiError(409, 'The booking status changed while updating. Please refresh and try again.');
+
+  if (body.status === 'Completed') {
+    const amountText = Number(updated.totalAmount).toLocaleString('en-US');
+    await notify({
+      userId: updated.customerId,
+      type: 'service_completed',
+      title: 'Catering service completed — payment now available',
+      message: `Booking ${updated.bookingCode} is complete. You can now pay BDT ${amountText} securely through CaterPro.`,
+      link: `/dashboard/customer/bookings/${bookingId}`,
+    });
+    queueEmail({
+      to: updated.customerEmail,
+      subject: `Your catering service is complete — pay for booking ${updated.bookingCode}`,
+      text: `The catering service for booking ${updated.bookingCode} has been marked Completed. You can now pay the full amount of BDT ${amountText} securely from your CaterPro dashboard.`,
+      html: emailLayout(
+        'Catering service completed',
+        [
+          `Hello ${updated.customerName || 'there'},`,
+          `${updated.managerBusinessName || 'Your catering manager'} has marked booking ${updated.bookingCode} as Completed.`,
+          `Amount due: BDT ${amountText} (full payment).`,
+          'Payment is now available in your dashboard. CaterPro never asks for advance or partial payments.',
+        ],
+        `/dashboard/customer/bookings/${bookingId}`,
+      ),
+    });
+  }
+
+  return ok(res, serializeBooking(updated, { allowedNextStatuses: nextStatusesFor(updated) }));
 });
 
 
